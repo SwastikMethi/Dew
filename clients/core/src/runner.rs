@@ -596,7 +596,8 @@ fn drive_talk<T: Transport>(
         c.send_text(&request)?;
         let start = Instant::now();
         let outcome = wait_for_task(c, Some(&request), budget, || start.elapsed(), output, frontend);
-        let answer = c.said.drain(..).collect::<Vec<_>>().join(" ");
+        let sentences = std::mem::take(&mut c.said);
+        let failed_action = c.results.iter().any(|result| !result.ok);
         for result in c.results.drain(..) {
             if let Some(error) = result.error {
                 report(frontend, output, format!("{} ok=false {error}", result.cmd_id));
@@ -630,11 +631,19 @@ fn drive_talk<T: Transport>(
             c.release_input();
             outcome?;
             output(format!("Drive finished in {} ms", start.elapsed().as_millis()));
-            if !answer.is_empty() {
-                // Keep speaker output out of the command recognizer.
+            if !failed_action && !sentences.is_empty() {
+                // Untagged Say events can claim success. Keep them behind the task result.
                 c.stop_voice();
-                notify(frontend, FrontendEvent::Reply(answer.clone()));
-                speak(c, frontend, &answer)?;
+                if frontend.is_some() {
+                    for sentence in sentences {
+                        c.poll_user()?;
+                        if c.stopped() { return Ok(()); }
+                        notify(frontend, FrontendEvent::Reply(sentence.clone()));
+                        speak(c, frontend, &sentence)?;
+                    }
+                } else {
+                    c.speak(&sentences.join(" "))?;
+                }
                 c.finish_prompt()?;
                 if c.stopped() {
                     return Ok(());
