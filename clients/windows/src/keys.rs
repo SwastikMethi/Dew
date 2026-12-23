@@ -46,7 +46,8 @@ pub fn wheel_units(lines: i64) -> Option<i16> {
 pub const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
 
 const NAMED: &[(&str, u16)] = &[
-    ("delete", 0x08),
+    ("delete", 0x2E),
+    ("del", 0x2E),
     ("backspace", 0x08),
     ("tab", 0x09),
     ("return", 0x0D),
@@ -91,6 +92,8 @@ const EXTENDED: &[&str] = &[
     "right",
     "down",
     "forwarddelete",
+    "delete",
+    "del",
     "cmd",
     "win",
     "rightcmd",
@@ -639,6 +642,11 @@ mod tests {
 
     #[test]
     fn named_letters_function_and_layout_keys() {
+        for key in ["del", "delete", "forwarddelete"] {
+            assert_eq!(virtual_key(key).unwrap(), Vk::Code(0x2E));
+            assert!(is_extended(key));
+        }
+        assert_eq!(virtual_key("backspace").unwrap(), Vk::Code(0x08));
         assert_eq!(virtual_key("return").unwrap(), Vk::Code(0x0D));
         assert_eq!(virtual_key("cmd").unwrap(), Vk::Code(0x5B));
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));

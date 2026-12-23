@@ -177,6 +177,10 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if self.terra_request is not None:
+            if not verdict.reason.startswith("Voice: "):
+                return False
+            what = verdict.reason
         approved = await s.request(
             key,
             "confirm.request",
@@ -187,6 +191,9 @@ class WireGate(SafetyGate):
             countdown_s=60,
         )
         await s.label("Working")
+        if self.terra_request is not None:
+            self.declined = approved is not True
+            s.trace_bar("approval", cmd_id=s.cmd_id, confirm_id=key, approved=approved is True)
         return approved is True
 
     async def finalize(self, cmd, v):
@@ -199,7 +206,10 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        result = await super().finalize(cmd, v)
+        if self.terra_request is not None and result.action == "deny" and not getattr(self, "declined", False):
+            self.refusal = result.reason
+        return result
 
 
 class DryRunOnly(ValueError):
@@ -565,7 +575,11 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if s.platform == "windows" and s.mode == "drive" and error == "off_target_window: foreground changed since the frame" and self._recoveries < MAX_RECOVERIES:
+            if getattr(self.gate, "declined", False):
+                self.killswitch.trigger("voice approval cancelled")
+            elif getattr(self.gate, "refusal", ""):
+                self.killswitch.trigger(self.gate.refusal)
+            elif s.platform == "windows" and s.mode == "drive" and error == "off_target_window: foreground changed since the frame" and self._recoveries < MAX_RECOVERIES:
                 self._recoveries += 1
                 self.feedback.append("Foreground changed before input. Recheck the new screenshot and the intended app before acting.")
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq and f.jpeg != frame.jpeg, 5):

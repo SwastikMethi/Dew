@@ -836,7 +836,8 @@ class Session:
                     # title may be model text, so it never becomes a user task.
                     if (d.get("terra_voice") is True and self.owner and self.platform == "windows"
                             and not replay and self.cfg.provider == "chatgpt:gpt-6.1-terra"):
-                        await self.start(d["text"], user=True, provider=self.cfg.provider, direct_voice=True)
+                        await self.start(d["text"], user=True, provider=self.cfg.provider, direct_voice=True,
+                                         bar=d.get("source") in ("voice", "typed"))
                     else:
                         await self.start(d["text"], user=not replay)
             case "client.state":
@@ -865,6 +866,8 @@ class Session:
                     # session sent: skip it, keep the others (public #1226).
                     current = getattr(self, "cmd_id", None)
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
+                        self.trace_bar("client_result", cmd_id=current, result="posted" if r.get("ok") else "failed",
+                                       error=r.get("error"), frontmost_app=self.state.get("frontmost_app"))
                         self.resolve(current, r)
             case "confirm.reply":
                 self.trace_bar("confirm.reply", confirm_id=d.get("confirm_id"), approved=d.get("approved"))
@@ -1131,7 +1134,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, direct_voice=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, direct_voice=False, bar=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1139,6 +1142,11 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        if bar and self.terra_drive and text.strip().casefold().rstrip(".!?").removeprefix("please ") in {
+            "close the current window", "close this window", "close the active window",
+            "press alt+f4", "press alt f4", "press alt plus f4",
+        }:
+            return self.start_instant(text, instant.Intent("press", keys=("alt", "f4")), user=True, bar=True)
         routine = None
         if user and key is None and provider is None:
             routine = routines.match(self.routines, text)
@@ -1170,6 +1178,8 @@ class Session:
             b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
             if direct_voice:
                 b.gate.confirmations = False
+                if bar and self.terra_drive:
+                    b.gate.terra_request = text.split("Latest instruction: ")[-1].split("\nUse the current screen")[0]
         except Exception:
             self.mode = previous
             raise
@@ -1365,7 +1375,7 @@ class Session:
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, bar=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -1376,7 +1386,7 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider, bar))
         return self.describe(t)
 
     def pointer_px(self, frame):
@@ -1386,7 +1396,7 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
-    async def run_instant(self, t, intent, decider=None):
+    async def run_instant(self, t, intent, decider=None, bar=False):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         b = None
@@ -1395,6 +1405,8 @@ class Session:
             async with asyncio.timeout(self.task_timeout):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
+                if bar:
+                    b.gate.terra_request = "close this window"
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
@@ -1432,6 +1444,8 @@ class Session:
                         else "stopped"
                     )
                 )
+                if getattr(b.gate, "declined", False):
+                    why = "voice approval cancelled"
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:

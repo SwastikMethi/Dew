@@ -123,7 +123,7 @@ impl ParakeetWorker {
             Ok((line, generation)) => {
                 let value: serde_json::Value = serde_json::from_str(&line).map_err(|_| "Invalid voice response")?;
                 if let Some(words) = value.get("text").and_then(|v| v.as_str()) {
-                    Ok(Some(VoiceEvent::Transcript(words.into(), generation)))
+                    Ok(Some(VoiceEvent::Transcript(words.into(), generation, value["quiet"] == true)))
                 } else if let Some(echo_cancelled) = value["ready"].as_bool() {
                     Ok(Some(VoiceEvent::Ready { echo_cancelled }))
                 } else if value["reconnect"] == true {

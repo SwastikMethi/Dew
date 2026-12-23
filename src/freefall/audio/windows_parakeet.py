@@ -83,13 +83,13 @@ class Recognizer:
         return clean_transcript(str(text))
 
 
-def emit_transcript(recognizer, pcm, rate, replies):
+def emit_transcript(recognizer, pcm, rate, replies, *, quiet=False):
     started = time.monotonic()
     text = recognizer.transcribe(pcm, rate)
     log(f"device={recognizer.device} duration_ms={int((time.monotonic()-started)*1000)}")
     if len(text.encode("utf-8")) > 2000 or any(ord(c) < 32 for c in text):
         raise ValueError("Invalid transcript")
-    print(json.dumps({"text": text}), file=replies, flush=True)
+    print(json.dumps({"text": text, "quiet": quiet}), file=replies, flush=True)
 
 
 def stream(recognizer, replies, frames, continuous=True):
@@ -97,7 +97,11 @@ def stream(recognizer, replies, frames, continuous=True):
     idle_since = time.monotonic()
     ready = False
     quiet_ms = 500
-    for pcm, rate, protected in frames:
+    quiet = False
+    for pcm, rate, protected, playback in frames:
+        if not vad._active and not vad._voiced_samples:
+            quiet = True
+        quiet = quiet and not playback
         if not ready:
             if continuous:
                 print(json.dumps({"ready": protected}), file=replies, flush=True)
@@ -119,7 +123,7 @@ def stream(recognizer, replies, frames, continuous=True):
                 if event.kind == "start" and continuous:
                     print('{"onset":true}', file=replies, flush=True)
                 elif event.kind == "end":
-                    emit_transcript(recognizer, event.pcm, rate, replies)
+                    emit_transcript(recognizer, event.pcm, rate, replies, quiet=quiet)
                     if not continuous:
                         return
                     idle_since = time.monotonic()

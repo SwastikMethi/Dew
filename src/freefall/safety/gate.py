@@ -2215,6 +2215,12 @@ class SafetyGate:
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
+            if self.terra_request is not None and cmd.verb in ("click", "el_press", "double", "drag"):
+                name = self._describe(cmd, under, targets)
+                if name:
+                    floor = "target is " + name
+            if self.terra_request is not None and floor:
+                return Verdict("confirm", floor, score, ms, backend)
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".
@@ -2234,6 +2240,69 @@ class SafetyGate:
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
+
+    terra_request: str | None = None
+
+    def terra_action(self, cmd, v):
+        """Only a current, explicit request can reach the bar's spoken check."""
+        if cmd.verb not in ("press", "hold", "release", "click", "double", "drag", "el_press", "type", "el_type"):
+            return None
+        keys = self.keys_down(cmd)
+        label = v.reason if v.reason.startswith(("target is ", "the focused element is ")) else ""
+        task = self.terra_request.casefold()
+        label = label.removesuffix(", where Return may send")
+        if any(c <= keys for c in self.system_combos) or re.search(
+            r"\b(shut ?down|restart|uninstall|end task|kill process|taskkill|format disk)\b", label + " " + task, re.I
+        ):
+            return Verdict("deny", "system operation outside Terra permissions")
+        action = ""
+        if self.closes(cmd):
+            action = "close"
+        elif "forwarddelete" in keys or v.reason.startswith("deletes:"):
+            action = "delete"
+        elif v.reason.startswith("sends:"):
+            action = "send"
+        elif keys == {"control", "s"}:
+            action = "overwrite"
+        elif (cmd.verb in ("click", "double", "el_press", "drag") or self.enters_line(cmd)
+              or "space" in keys or cmd.args.get("key") == "mouse"):
+            match = re.search(r"\b(close|quit|delete|remove|trash|overwrite|replace|save|send|submit|post)\b", label, re.I)
+            if match:
+                action = match[1].lower()
+            elif self.enters_line(cmd) or "space" in keys:
+                intent = re.search(r"\b(send|submit|overwrite|replace|delete|close)\b", task)
+                if intent:
+                    if label == "the focused element is unknown":
+                        return Verdict("deny", "clarify the focused control or use a named button")
+                    action = intent[1]
+            elif (not label or re.search(r"\b(ok|yes|confirm|continue)\b", label, re.I)) and re.search(
+                r"\b(send|submit|post|delete|remove|overwrite|replace|close|quit)\b", task
+            ) and cmd.verb in ("click", "el_press", "double", "drag", "hold"):
+                return Verdict("deny", "unclear target: use a named control or shortcut")
+        if not action:
+            if v.reason.endswith("where Return may send") or (
+                self.enters_line(cmd) and cmd.verb in TEXT_VERBS and not re.search(r"\b(editor|notepad|document)\b", task)
+            ):
+                return Verdict("deny", "clarify the destination before pressing Return")
+            if v.reason.startswith(SYSTEM_REASON) or re.search(r"\b(pay|purchase|buy now|transfer funds|password)\b", label, re.I):
+                return Verdict("deny", "outside everyday approvals")
+            return None
+        verb, pattern = next((a, p) for a, p in (
+            ("close", r"close|quit|exit|dismiss"), ("delete", r"delete|trash|remove|recycle"),
+            ("overwrite", r"overwrite|replace|save"), ("send", r"send|submit|post"),
+        ) if re.fullmatch(p, action))
+        if verb == "close" and re.fullmatch(r"(?:please )?(?:press )?(?:alt[ +]f4|ctrl[ +](?:w|f4))[.!]?", task):
+            task = "close"
+        if (not re.search(r"\b(?:" + pattern + r")\b", task)
+                or re.search(r"\b(don['’]?t|not|never|cancel|stop)\b", task)
+                or cmd.verb in ("hold", "double", "drag", "type", "el_type")
+                or cmd.args.get("count", 1) != 1 or self.held_keys()):
+            return Verdict("deny", "clarify one explicit action and target")
+        consequence = {"close": "Close the active window" if "option" in keys or "window" in task else "Close the current tab or document",
+                       "delete": "Delete the selection permanently" if "shift" in keys else "Delete the selection",
+                       "send": "Submit the form" if "submit" in task else "Send the message",
+                       "overwrite": "Overwrite the current document"}[verb]
+        return Verdict("confirm", "Voice: " + consequence + (f" ({label[:100]})" if label else ""))
 
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
         # Assessments run concurrently; this runs in command order. A line
@@ -2256,6 +2325,12 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
+        if self.terra_request is not None and v.action != "deny":
+            if v.reason.startswith("Voice: "):
+                return v
+            action = self.terra_action(cmd, v)
+            if action:
+                return action
         if v.action == "confirm" and not self.confirmations:
             closes = self.closes(cmd)
             if closes:

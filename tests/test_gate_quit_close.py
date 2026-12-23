@@ -174,3 +174,61 @@ def test_a_reported_ctrl_send_does_not_ask_with_confirmations_off(monkeypatch, p
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(["ctrl"], ["press enter"], confirmations=False, platform=platform)
     assert verdicts[0].action == "allow" and verdicts[0].reason.startswith("sends:") and asked == []
+
+
+@pytest.mark.parametrize("task,line,under,expected", [
+    ("close tab", "press ctrl+w", "", "confirm"),
+    ("close window", "press alt+f4", "", "confirm"),
+    ("close tab", "press ctrl+f4", "", "confirm"),
+    ("delete file", "press del", "", "confirm"),
+    ("overwrite document", "press ctrl+s", "", "confirm"),
+    ("send message", "press ctrl+return", "", "confirm"),
+    ("submit the form", "press return", "", "deny"),
+    ("submit the form", "press return", "button Submit", "confirm"),
+    ("close the window", "click 3 5", "", "deny"),
+    ("press ctrl+w", "press ctrl+w", "", "confirm"),
+    ("delete it", "click 4 5", "button Delete", "confirm"),
+    ("submit form", "click 4 5", "button Submit", "confirm"),
+    ("overwrite file", "click 4 5", "button Replace", "confirm"),
+    ("send a message", "click 4 5", "button Send", "confirm"),
+    ("search for reviews", "click 4 5", "button Delete", "deny"),
+    ("do not send", "press ctrl+return", "", "deny"),
+    ("run", "press win+r", "", "deny"),
+    ("shutdown", 'type "shutdown /s"', "", "deny"),
+    ("search", "press ctrl+l", "", "allow"),
+    ("search", "press return", "Search", "allow"),
+    ("calculate", "press return", "", "allow"),
+])
+def test_bar_action_floor(monkeypatch, task, line, under, expected):
+    as_brain_host(monkeypatch, "windows")
+    gate = SafetyGate(FakeDecider({"risk": 0}), platform="windows", confirmations=False)
+    gate.terra_request = task
+    cmd = parse_line(line)
+    v = asyncio.run(gate.assess(cmd, None, "", under=under))
+    verdict = gate.ordered_verdict(cmd, v)
+    assert verdict.action == expected, verdict
+    if expected == "confirm":
+        assert verdict.reason.startswith("Voice: ")
+
+
+def test_voice_request_ids_expire_and_resolve_only_once():
+    from types import SimpleNamespace
+
+    async def check():
+        s = SimpleNamespace(pending={})
+        async def send(kind, **data):
+            assert kind == "confirm.request"
+
+        s.emit = send
+        assert await Session.request(s, "old", "confirm.request", 0) is None
+        live = asyncio.create_task(Session.request(s, "live", "confirm.request", 1))
+        await asyncio.sleep(0)
+        Session.resolve(s, "old", True)
+        Session.resolve(s, "wrong", True)
+        assert not s.pending["live"].done()
+        Session.resolve(s, "live", False)
+        Session.resolve(s, "live", True)
+        assert await live is False
+        assert not s.pending
+
+    asyncio.run(check())

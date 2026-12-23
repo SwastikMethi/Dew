@@ -25,7 +25,7 @@ def test_continuous_listening_signals_onset_before_final_text(speech):
     def mic():
         for _ in range(2):
             for pcm in [voice] * 3 + [quiet] * 5:
-                yield pcm, 16000, True
+                yield pcm, 16000, True, False
 
     def transcribe(pcm, rate):
         assert json.loads(out.getvalue().splitlines()[-1]) == {"onset": True}
@@ -34,7 +34,7 @@ def test_continuous_listening_signals_onset_before_final_text(speech):
 
     speech.stream(SimpleNamespace(device="gpu", transcribe=transcribe), out, mic())
     assert list(map(json.loads, out.getvalue().splitlines())) == [{"ready": True}] + [
-        {"onset": True}, {"text": "Wait, use a new tab."},
+        {"onset": True}, {"text": "Wait, use a new tab.", "quiet": True},
     ] * 2
 
 
@@ -90,7 +90,7 @@ def test_playback_and_uncertain_overlap_never_reach_recognizer(speech):
     out = io.StringIO()
     voice, quiet = b"\x00\x20" * 480, bytes(960)
     frames = [None] * 10 + [quiet] * 20 + [voice] * 5 + [None] * 6 + [voice] * 6 + [quiet] * 21
-    speech.stream(None, out, ((p, 16000, False) for p in frames))
+    speech.stream(None, out, ((p, 16000, False, False) for p in frames))
     assert list(map(json.loads, out.getvalue().splitlines())) == [
         {"ready": False}, {"onset": True}, {"text": ""},
     ]
@@ -102,6 +102,13 @@ def test_only_fresh_speech_after_playback_is_accepted(speech, continuous):
     voice, quiet = b"\x00\x20" * 480, bytes(960)
     frames = [None, voice, voice, voice] + [quiet] * 20 + [voice] * 6 + [quiet] * 20
     recognizer = SimpleNamespace(device="gpu", transcribe=lambda pcm, rate: "Fresh command")
-    speech.stream(recognizer, out, ((p, 16000, False) for p in frames), continuous)
+    speech.stream(recognizer, out, ((p, 16000, False, False) for p in frames), continuous)
     prefix = [{"ready": False}, {"onset": True}] if continuous else []
-    assert list(map(json.loads, out.getvalue().splitlines())) == prefix + [{"text": "Fresh command"}]
+    assert list(map(json.loads, out.getvalue().splitlines())) == prefix + [{"text": "Fresh command", "quiet": True}]
+
+
+def test_overlap_can_interrupt_but_cannot_approve(speech):
+    out = io.StringIO()
+    frames = [(b"\x00\x20" * 480, 16000, True, True)] * 6 + [(bytes(960), 16000, True, False)] * 20
+    speech.stream(SimpleNamespace(device="gpu", transcribe=lambda *_: "yes"), out, frames)
+    assert json.loads(out.getvalue().splitlines()[-1]) == {"text": "yes", "quiet": False}
