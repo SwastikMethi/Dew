@@ -5,7 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SpVoice};
@@ -51,6 +51,7 @@ pub struct ParakeetWorker {
     child: std::process::Child,
     lines: mpsc::Receiver<(String, u64)>,
     onset: Arc<AtomicU64>,
+    ready: Arc<AtomicBool>,
 }
 
 impl ParakeetWorker {
@@ -93,18 +94,23 @@ impl ParakeetWorker {
             }
             signal.store(u64::MAX, Ordering::Release);
         });
+        let ready = Arc::new(AtomicBool::new(false));
+        let listening = ready.clone();
         let stderr = child.stderr.take().ok_or("Voice status unavailable")?;
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 match String::from_utf8_lossy(&line).trim_matches(['\0', '\r']) {
-                    "READY" => eprintln!("Listening... Speak now."),
+                    "READY" => {
+                        listening.store(true, Ordering::Release);
+                        eprintln!("Listening... Speak now.");
+                    }
                     "FALLBACK" => eprintln!("GPU unavailable. Using local CPU speech recognition."),
                     "LOG_FAILED" => eprintln!("Could not write the local voice log."),
                     _ => {}
                 }
             }
         });
-        Ok(Self { child, lines, onset })
+        Ok(Self { child, lines, onset, ready })
     }
 
     pub(super) fn start_stream(&mut self) -> Result<(), String> {
@@ -117,6 +123,9 @@ impl ParakeetWorker {
 
     pub(super) fn poll(&self) -> Result<Option<freefall_client_core::backend::VoiceEvent>, String> {
         use freefall_client_core::backend::VoiceEvent;
+        if self.ready.swap(false, Ordering::AcqRel) {
+            return Ok(Some(VoiceEvent::Ready));
+        }
         match self.lines.try_recv() {
             Ok((line, generation)) => {
                 let value: serde_json::Value = serde_json::from_str(&line).map_err(|_| "Invalid voice response")?;

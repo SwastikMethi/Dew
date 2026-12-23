@@ -497,14 +497,16 @@ For models that use a 0–1000 grid, Guide scales each point of a pen or marker 
 
 While Freefall runs, it streams your screen to the model you pick, like other screen agents. The first time, one screen says so before any frame is sent: "Freefall sends your screen, your voice and the text of the app you are using to <provider>, while it is running." You accept it once. While it is connected, the menu bar shows what goes where: "Screen → OpenAI" while it works for you, "Shared with OpenAI when you ask" while idle, and "OpenRouter (Google model)" when a router passes your request on.
 
-This Windows source build adds terminal controls for Preview, Background,
-Guide and Drive. The optional **Floating bar** menu entry opens Terra's
-compact controls. Use **Type** to open the command box or **Mic** for one
-spoken request. **Stop** cancels work and closes the microphone. **Drive**
-requires the existing Windows opt-in and shares the primary screen.
+On Windows choose **Floating bar** in the launcher. Click the scope below Terra
+to select a mode and running app. Drive shares the primary screen and uses the
+existing Windows opt-in. The keyboard opens the command box. Press Enter to
+submit, then type another request at **Your turn**. Use the microphone or
+`/talk` for conversation, or `/voice` for a single spoken request. Wait for
+**Listening** before speaking. Typed sessions also support `/history`,
+`/speak`, and `/save NAME` for eligible Background routines. Stop or double
+Esc ends the session. Select **Exit Terra** in the scope menu to close the bar.
 
-The original terminal also supports Preview, Background,
-Guide and Drive. [Windows setup and limits](clients/windows/README.md)
+[Windows setup and limits](clients/windows/README.md)
 covers the one-time Drive setting, sharing and follow-up commands.
 
 The Windows and Linux previews do the same in the terminal. A run with `--text` prints the hosted services the brain reports and waits for Enter before the first frame; `--yes` accepts on the command line. The answer is kept in `~/.freefall/client-consent.json`, and a run that names a service you have not accepted asks again. A run without `--text` only checks the connection and sends no frame. `--fake` sends a test image, never your screen, and does not ask.

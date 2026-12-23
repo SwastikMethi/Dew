@@ -97,6 +97,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     y: y.floor() as i32,
                 };
                 // SAFETY: plain queries; the result is checked before use.
+                super::bar::avoid(screen)?;
                 let h = unsafe { WindowFromPoint(screen) };
                 if !owned_by(h, target) {
                     return Err("off_target_window".into());
@@ -114,6 +115,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     y: y.floor() as i32,
                 };
                 // SAFETY: as above.
+                super::bar::avoid(screen)?;
                 let h = unsafe { WindowFromPoint(screen) };
                 if !owned_by(h, target) {
                     return Err("off_target_window".into());
@@ -214,6 +216,23 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        if super::bar::active() {
+            if super::bar::owns_foreground() {
+                return Err("Drive stopped because Terra has focus".into());
+            }
+            let mut point = POINT::default();
+            unsafe { GetCursorPos(&mut point).map_err(|e| e.to_string())?; }
+            for event in events {
+                match event {
+                    PlannedEvent::MouseMove { x, y } => {
+                        point = POINT { x: x.floor() as i32, y: y.floor() as i32 };
+                        super::bar::avoid(point)?;
+                    }
+                    PlannedEvent::MouseDown { .. } | PlannedEvent::Scroll { .. } => super::bar::avoid(point)?,
+                    _ => {}
+                }
+            }
+        }
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,

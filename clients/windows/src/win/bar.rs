@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -19,9 +20,13 @@ const EXPAND: usize = 102;
 const STOP: usize = 103;
 const SEND: usize = 104;
 const MODE: usize = 105;
-const BLACK: COLORREF = COLORREF(0x111111);
+const BLACK: COLORREF = COLORREF(0x111010);
+const INPUT: COLORREF = COLORREF(0x252222);
+const MUTED: COLORREF = COLORREF(0xc0c1c2);
+const NAMES: [&str; 4] = ["Preview", "Guide", "Background", "Drive"];
 const ORANGE: COLORREF = COLORREF(0x2e79ff);
 const WHITE: COLORREF = COLORREF(0xf7f7f7);
+const STATUS: usize = 107;
 const MODES: [&str; 4] = ["dry-run", "guide", "background", "drive"];
 
 #[derive(Clone, Copy)]
@@ -33,27 +38,181 @@ enum Icon {
     Send,
 }
 
-// Keep native buttons and their text names. The bitmap only changes what they draw.
-fn button_icon(button: HWND, icon: Option<Icon>, size: i32) {
+// The worker only requests relocation. The UI thread owns the window and its layout.
+static HANDLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+const RELOCATE: u32 = WM_APP + 1;
+
+pub(super) fn avoid(point: POINT) -> Result<(), String> {
+    let raw = HANDLE.load(Ordering::Acquire);
+    if raw == 0 {
+        return Ok(());
+    }
+    let hwnd = HWND(raw as _);
     unsafe {
-        let bitmap = icon.and_then(|icon| draw_icon(button, icon, size));
-        let style = GetWindowLongPtrW(button, GWL_STYLE) & !(BS_BITMAP as isize);
-        if bitmap.is_some() {
-            SetWindowLongPtrW(button, GWL_STYLE, style | BS_BITMAP as isize);
+        let covers = || {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).is_ok() && PtInRect(&rect, point).as_bool()
+        };
+        if covers() {
+            let mut result = 0;
+            SendMessageTimeoutW(
+                hwnd,
+                RELOCATE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                250,
+                Some(&mut result),
+            );
+            if covers() {
+                return Err("Terra is covering this target".into());
+            }
         }
-        let previous = SendMessageW(
-            button,
-            BM_SETIMAGE,
-            Some(WPARAM(IMAGE_BITMAP.0 as usize)),
-            Some(LPARAM(bitmap.map_or(0, |image| image.0 as isize))),
-        );
-        if bitmap.is_none() {
-            SetWindowLongPtrW(button, GWL_STYLE, style);
+    }
+    Ok(())
+}
+
+fn motion_enabled() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && enabled != 0
+    }
+}
+
+fn rounded(dc: HDC, rect: RECT, radius: i32, fill: COLORREF, edge: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, edge);
+        let old_brush = SelectObject(dc, brush.into());
+        let old_pen = SelectObject(dc, pen.into());
+        let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(pen.into());
+    }
+}
+
+fn paint_button(item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    let mut rect = item.rcItem;
+    let id = item.CtlID as usize;
+    let label = get(item.hwndItem);
+    let size = rect.bottom;
+    let focus = item.itemState.0 & (ODS_FOCUS.0 | ODS_SELECTED.0) != 0;
+    if id == STATUS {
+        unsafe {
+            let brush = CreateSolidBrush(BLACK);
+            FillRect(dc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+            let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
+            let old = SelectObject(dc, HGDIOBJ(font.0 as _));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, WHITE);
+            let mut title: Vec<u16> = label.encode_utf16().collect();
+            DrawTextW(dc, &mut title, &mut rect, DT_SINGLELINE | DT_VCENTER);
+            let mut extent = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &title, &mut extent);
+            let phase = BAR.with(|state| {
+                state
+                    .try_borrow()
+                    .ok()
+                    .and_then(|s| s.as_ref().map(|b| b.phase))
+                    .unwrap_or_default()
+            });
+            let animate = matches!(label.as_str(), "Listening" | "Speaking" | "Working") && motion_enabled();
+            let px = |n| n * size / 19;
+            for (index, level) in [5, 11, 14, 8, 4].into_iter().enumerate() {
+                let x = extent.cx + px(9 + index as i32 * 5);
+                let level = if animate {
+                    4 + (level + phase + index as i32 * 2) % 11
+                } else {
+                    level
+                };
+                let h = px(level);
+                rounded(
+                    dc,
+                    RECT {
+                        left: x,
+                        top: (size - h) / 2,
+                        right: x + px(3),
+                        bottom: (size + h) / 2,
+                    },
+                    px(2),
+                    ORANGE,
+                    ORANGE,
+                );
+            }
+            SelectObject(dc, old);
         }
-        if previous.0 != 0 {
-            let _ = DeleteObject(HBITMAP(previous.0 as _).into());
+        return;
+    }
+    let primary = matches!(id, MIC | SEND);
+    let fill = if primary {
+        ORANGE
+    } else if id == STOP {
+        COLORREF(0x2c2a2a)
+    } else {
+        BLACK
+    };
+    unsafe {
+        let base = CreateSolidBrush(if id == SEND { INPUT } else { BLACK });
+        FillRect(dc, &rect, base);
+        let _ = DeleteObject(base.into());
+        rounded(dc, rect, size / 2, fill, if focus { WHITE } else { fill });
+        let icon = match id {
+            MIC => Icon::Microphone,
+            EXPAND if label.starts_with("Collapse") => Icon::Collapse,
+            EXPAND => Icon::Keyboard,
+            STOP => Icon::Stop,
+            SEND if label == "Send" => Icon::Send,
+            _ => {
+                let mut title: Vec<u16> = label.encode_utf16().collect();
+                let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
+                let old = SelectObject(dc, HGDIOBJ(font.0 as _));
+                SetTextColor(dc, if primary { BLACK } else { MUTED });
+                SetBkMode(dc, TRANSPARENT);
+                let align = if primary { DT_CENTER } else { DT_LEFT };
+                DrawTextW(
+                    dc,
+                    &mut title,
+                    &mut rect,
+                    align | DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX,
+                );
+                SelectObject(dc, old);
+                return;
+            }
+        };
+        let side = size * 58 / 100;
+        if let Some(bitmap) = draw_icon(item.hwndItem, icon, side * 3) {
+            let source = CreateCompatibleDC(Some(dc));
+            let old = SelectObject(source, bitmap.into());
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+            let _ = StretchBlt(
+                dc,
+                (rect.right - side) / 2,
+                (size - side) / 2,
+                side,
+                side,
+                Some(source),
+                0,
+                0,
+                side * 3,
+                side * 3,
+                SRCCOPY,
+            );
+            SelectObject(source, old);
+            let _ = DeleteDC(source);
+            let _ = DeleteObject(bitmap.into());
         }
-        let _ = InvalidateRect(Some(button), None, true);
     }
 }
 
@@ -74,7 +233,7 @@ fn draw_icon(button: HWND, icon: Icon, size: i32) -> Option<HBITMAP> {
         let old_image = SelectObject(dc, image.into());
         let (background, ink) = match icon {
             Icon::Microphone | Icon::Send => (ORANGE, BLACK),
-            Icon::Stop => (BLACK, ORANGE),
+            Icon::Stop => (COLORREF(0x2c2a2a), ORANGE),
             _ => (BLACK, WHITE),
         };
         let surface = CreateSolidBrush(background);
@@ -156,8 +315,14 @@ struct Bar {
     expand: HWND,
     stop: HWND,
     send: HWND,
-    mode: HWND,
-    app: HWND,
+    mode: usize,
+    left: bool,
+    transition: Option<(std::time::Instant, bool)>,
+    follow: Option<Sender<String>>,
+    small: HFONT,
+    field: HBRUSH,
+    phase: i32,
+    app: String,
     task: HWND,
     status: HWND,
     reply: HWND,
@@ -203,12 +368,16 @@ fn set(hwnd: HWND, text: &str) {
 }
 
 fn get(hwnd: HWND) -> String {
-    let mut buf = [0u16; 2049];
+    let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize + 1];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-pub(crate) fn owns_foreground() -> bool {
+pub(super) fn active() -> bool {
+    HANDLE.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn owns_foreground() -> bool {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
@@ -224,56 +393,47 @@ impl Bar {
                     hwnd,
                     w!("BUTTON"),
                     title,
-                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
                     id,
                 )
             };
-            let mode = child(
-                hwnd,
-                w!("COMBOBOX"),
-                w!("Mode"),
-                WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                MODE,
-            )?;
-            for name in [w!("Preview"), w!("Guide"), w!("Background"), w!("Drive")] {
-                SendMessageW(mode, CB_ADDSTRING, None, Some(LPARAM(name.as_ptr() as isize)));
-            }
-            SendMessageW(mode, CB_SETCURSEL, Some(WPARAM(0)), None);
-            let app = child(
-                hwnd,
-                w!("EDIT"),
-                w!(""),
-                WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0,
-            )?;
             let task = child(
                 hwnd,
                 w!("EDIT"),
                 w!(""),
-                WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0,
+                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                106,
             )?;
-            for (edit, hint, max) in [(app, w!("App, e.g. notepad"), 150), (task, w!("Ask Terra"), 2000)] {
-                SendMessageW(edit, 0x1501, None, Some(LPARAM(hint.as_ptr() as isize))); // EM_SETCUEBANNER
-                SendMessageW(edit, 0x00c5, Some(WPARAM(max)), None); // EM_SETLIMITTEXT
-            }
+            SendMessageW(
+                task,
+                0x1501,
+                Some(WPARAM(1)),
+                Some(LPARAM(w!("Ask Terra").as_ptr() as isize)),
+            );
+            SendMessageW(task, 0x00c5, Some(WPARAM(2000)), None);
             Ok(Self {
                 hwnd,
                 mic: button(w!("Mic"), MIC)?,
                 expand: button(w!("Type"), EXPAND)?,
                 stop: button(w!("Stop"), STOP)?,
                 send: button(w!("Send"), SEND)?,
-                app,
-                mode,
+                app: String::new(),
+                mode: 0,
+                left: false,
+                transition: None,
+                follow: None,
+                small: HFONT::default(),
+                field: CreateSolidBrush(INPUT),
+                phase: 0,
                 task,
-                status: child(hwnd, w!("STATIC"), w!("Terra"), WINDOW_STYLE(0), 0)?,
-                scope: child(hwnd, w!("STATIC"), w!("Preview"), WINDOW_STYLE(0), 0)?,
+                status: child(hwnd, w!("STATIC"), w!("Terra"), WINDOW_STYLE(13), STATUS)?,
+                scope: button(w!("Preview - Choose app"), MODE)?,
                 reply: child(
                     hwnd,
                     w!("EDIT"),
                     w!(""),
-                    WS_BORDER | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-                    0,
+                    WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+                    108,
                 )?,
                 expanded: false,
                 previous: GetForegroundWindow(),
@@ -286,79 +446,184 @@ impl Bar {
         }
     }
 
-    fn mode(&self) -> usize {
-        (unsafe { SendMessageW(self.mode, CB_GETCURSEL, None, None) }.0 as usize).min(3)
+    fn idle(&self) -> bool {
+        self.job.is_none() || self.follow.is_some()
+    }
+
+    fn scope_label(&self) -> String {
+        let target = if self.mode == 3 {
+            "Primary screen"
+        } else if self.app.is_empty() {
+            "Choose app"
+        } else {
+            &self.app
+        };
+        format!("{} \u{b7} {target}", NAMES[self.mode])
+    }
+
+    fn pick(&mut self) {
+        if !self.idle() {
+            return;
+        }
+        let mut apps = std::collections::BTreeSet::new();
+        for window in super::probe::raw_windows() {
+            if !window.visible
+                || window.cloaked
+                || window.iconic
+                || window.tool
+                || crate::winlist::is_shell_window(&window.class)
+            {
+                continue;
+            }
+            let pid = crate::winlist::owner(&window).0;
+            if pid != std::process::id()
+                && let Some(path) = super::probe::image_path(pid)
+                && let Some(name) = std::path::Path::new(&path).file_stem().and_then(|s| s.to_str())
+            {
+                apps.insert(name.to_string());
+            }
+        }
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let checked = |yes| if yes { MF_CHECKED } else { MF_STRING };
+            for (index, name) in NAMES.iter().enumerate() {
+                let _ = AppendMenuW(menu, checked(self.mode == index), index + 1, &HSTRING::from(*name));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            for (i, app) in apps.iter().enumerate() {
+                let _ = AppendMenuW(
+                    menu,
+                    checked(self.mode != 3 && app == &self.app),
+                    10 + i,
+                    &HSTRING::from(app.replace('&', "&&")),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
+            let mut pos = RECT::default();
+            let _ = GetWindowRect(self.scope, &mut pos);
+            let _ = SetForegroundWindow(self.hwnd);
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+                pos.left,
+                pos.top,
+                None,
+                self.hwnd,
+                None,
+            )
+            .0 as usize;
+            let _ = DestroyMenu(menu);
+            if id == 5 {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                return;
+            }
+            if id == 0 {
+                return;
+            }
+            let before = (self.mode, self.app.clone());
+            if (1..=4).contains(&id) {
+                self.mode = id - 1;
+            } else if id >= 10
+                && let Some(name) = apps.into_iter().nth(id - 10)
+            {
+                self.app = name;
+                if self.mode == 3 {
+                    self.mode = 0;
+                }
+            }
+            if before != (self.mode, self.app.clone()) {
+                self.follow.take();
+                self.expanded = false;
+                set(self.reply, "");
+                set(self.status, "Terra");
+                self.layout();
+            }
+            self.restore_target(false);
+        }
+    }
+
+    fn toggle(&mut self) {
+        self.expanded = !self.expanded;
+        self.transition = motion_enabled().then(|| (std::time::Instant::now(), self.expanded));
+        if self.transition.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), 2, 16, None);
+            }
+        }
+        self.layout();
     }
 
     fn layout(&mut self) {
         unsafe {
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let px = |v| v * dpi as i32 / 96;
-            let w = if self.expanded { 398 } else { 274 };
-            let h = if self.expanded {
-                if get(self.reply).is_empty() { 112 } else { 205 }
-            } else {
-                54
-            };
-            let mut area = RECT::default();
+            let mut progress = if self.expanded { 1.0 } else { 0.0 };
+            if let Some((start, opening)) = self.transition {
+                let t = start.elapsed().as_secs_f64() / 0.16;
+                if t >= 1.0 || opening != self.expanded {
+                    self.transition = None;
+                    let _ = KillTimer(Some(self.hwnd), 2);
+                } else {
+                    let remaining = (1.0 - t).powi(3);
+                    progress = if opening { 1.0 - remaining } else { remaining };
+                }
+            }
+            let w = 275 + (123.0 * progress).round() as i32;
+            let reply = self.expanded && !get(self.reply).is_empty();
+            let extra = if get(self.reply).is_empty() { 48.0 } else { 148.0 };
+            let h = 54 + (extra * progress).round() as i32;
             let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                area = info.rcWork;
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
             }
+            let area = info.rcWork;
+            let x = if self.left {
+                area.left + px(24)
+            } else {
+                area.right - px(w + 24)
+            };
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                area.right - px(w + 24),
-                area.bottom - px(h + 28),
+                x.max(area.left),
+                (area.bottom - px(h + 28)).max(area.top),
                 px(w),
                 px(h),
                 SWP_NOACTIVATE,
             );
-            let round = if self.expanded { 30 } else { 48 };
-            let region = CreateRoundRectRgn(0, 0, px(w) + 1, px(h) + 1, px(round), px(round));
+            let round = px(if self.expanded { 42 } else { 54 });
+            let region = CreateRoundRectRgn(0, 0, px(w) + 1, px(h) + 1, round, round);
             if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
-            let font = CreateFontW(
-                -px(14),
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                DEFAULT_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            for (child, x, y, cw, ch, visible) in [
-                (self.mic, 8, 8, 38, 38, true),
-                (self.status, 54, 8, w - 177, 19, true),
-                (self.scope, 54, 27, w - 177, 18, true),
-                (self.expand, w - 105, 8, 49, 38, true),
-                (self.stop, w - 54, 8, 46, 38, true),
-                (self.mode, 10, 55, 116, 125, self.expanded),
-                (self.app, 134, 55, 254, 22, self.expanded && self.mode() != 3),
-                (self.task, 10, 82, 307, 23, self.expanded),
-                (self.send, 323, 80, 65, 25, self.expanded),
-                (self.reply, 10, 112, 378, 83, self.expanded && h > 112),
-            ] {
-                let _ = MoveWindow(child, px(x), px(y), px(cw), px(ch), true);
-                SendMessageW(child, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-                let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
-            }
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(self.font.into());
-            }
-            self.font = font;
+            let font = |height, weight| {
+                CreateFontW(
+                    -px(height),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Segoe UI"),
+                )
+            };
+            let normal = font(14, 500);
+            let small = font(12, 400);
+            let allow = self.consent.is_some();
+            let idle = self.idle();
+            set(self.scope, &self.scope_label());
             set(
                 self.expand,
                 if self.expanded {
@@ -367,54 +632,101 @@ impl Bar {
                     "Type a command"
                 },
             );
-            button_icon(self.mic, Some(Icon::Microphone), px(25));
-            button_icon(
-                self.expand,
-                Some(if self.expanded { Icon::Collapse } else { Icon::Keyboard }),
-                px(25),
+            set(self.send, if allow { "Allow" } else { "Send" });
+            for (child, x, y, cw, ch, visible) in [
+                (self.mic, 8, 8, 38, 38, true),
+                (self.status, 56, 9, w - 147, 19, true),
+                (self.scope, 56, 28, w - 147, 17, true),
+                (self.expand, w - 84, 10, 35, 35, true),
+                (self.stop, w - 43, 10, 35, 35, true),
+                (self.task, 21, 61, 297, 22, self.expanded && !allow),
+                (
+                    self.send,
+                    if allow { 313 } else { 353 },
+                    58,
+                    if allow { 70 } else { 31 },
+                    31,
+                    self.expanded,
+                ),
+                (self.reply, 18, 105, 362, 83, reply),
+            ] {
+                let _ = MoveWindow(child, px(x), px(y), px(cw), px(ch), false);
+                let face = if child == self.scope { small } else { normal };
+                SendMessageW(child, WM_SETFONT, Some(WPARAM(face.0 as usize)), None);
+                let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+            for control in [self.mic, self.expand, self.scope, self.task, self.send] {
+                let _ = EnableWindow(control, idle || (allow && control == self.send));
+            }
+            for old in [self.font, self.small] {
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+            self.font = normal;
+            self.small = small;
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
             );
-            button_icon(self.stop, Some(Icon::Stop), px(25));
-            button_icon(self.send, self.consent.is_none().then_some(Icon::Send), px(19));
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
     fn start(&mut self, mic: bool) {
-        if self.job.is_some() {
+        if !self.idle() {
             return;
         }
-        let mode = self.mode();
-        let app = get(self.app);
-        if mode != 3 && app.trim().is_empty() {
-            self.expanded = true;
-            set(self.reply, "Choose a running app first.");
+        let mode = self.mode;
+        if mode != 3 && self.app.is_empty() {
+            self.pick();
+            if self.mode != mode || self.app.is_empty() {
+                return;
+            }
+        }
+        let words = if mic {
+            "/talk".into()
+        } else {
+            get(self.task).trim().to_owned()
+        };
+        if words.is_empty() {
+            return;
+        }
+        if self.follow.is_none() && (words == "/history" || words == "/speak" || words.starts_with("/save ")) {
+            self.notice("Run a task first. These commands use the previous turn.");
+            return;
+        }
+        if let Some(sender) = self.follow.take() {
+            if !self.restore_target(mode == 3) {
+                self.follow = Some(sender);
+                self.notice("Bring the target window forward and try again.");
+                return;
+            }
+            if !mic {
+                set(self.task, "");
+            }
+            self.expanded = false;
+            set(self.reply, "");
+            set(self.status, "Working");
             self.layout();
-            unsafe {
-                let _ = SetFocus(Some(self.app));
+            if sender.send(words).is_err() {
+                self.notice("Session ended. Please retry.");
             }
             return;
         }
-        let words = if mic { "/voice".into() } else { get(self.task) };
-        if words.trim().is_empty() || (!mic && words.trim().starts_with('/')) {
-            return;
-        }
-        let scope = if mode == 3 {
-            "Primary screen".into()
-        } else {
-            app.clone()
-        };
         let mut flags = vec![
             "--mode".into(),
             MODES[mode].into(),
             "--seconds".into(),
-            "300".into(),
+            if mode == 3 { u64::MAX.to_string() } else { "300".into() },
             "--text".into(),
             words,
             "--brain".into(),
             std::env::var("TERRA_BRAIN").unwrap_or_else(|_| freefall_client_core::protocol::DEFAULT_BRAIN_URL.into()),
         ];
         if mode != 3 {
-            flags.extend(["--private".into(), app.trim().into()]);
+            flags.extend(["--private".into(), self.app.clone()]);
         }
         let args = match runner::parse_for_client(&flags, freefall_client_core::consent::drive_allowed()) {
             Ok(args) => args,
@@ -428,13 +740,11 @@ impl Bar {
             return;
         }
         self.expanded = false;
-        set(self.scope, &scope);
         set(self.status, if mic { "Starting mic" } else { "Starting" });
         set(self.reply, "");
         if !mic {
             set(self.task, "");
         }
-        self.layout();
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
@@ -476,11 +786,7 @@ impl Bar {
             let _ = tx.send(Update::Finished(result));
         });
         self.job = Some((stop, rx, worker));
-        for control in [self.mic, self.expand, self.app, self.mode, self.task, self.send] {
-            unsafe {
-                let _ = EnableWindow(control, false);
-            }
-        }
+        self.layout();
     }
 
     fn notice(&mut self, text: &str) {
@@ -497,11 +803,12 @@ impl Bar {
             if !self.previous.is_invalid() && IsWindow(Some(self.previous)).as_bool() {
                 let _ = SetForegroundWindow(self.previous);
             }
-            !required || GetForegroundWindow() != self.hwnd
+            !required || (!self.previous.is_invalid() && GetForegroundWindow() == self.previous)
         }
     }
 
     fn cancel(&mut self) {
+        self.follow.take();
         if let Some((stop, _, _)) = &self.job {
             stop.store(true, Ordering::Release);
             set(self.status, "Stopping");
@@ -514,13 +821,26 @@ impl Bar {
     }
 
     fn tick(&mut self) {
-        if self.job.is_none() {
+        self.phase = (self.phase + 1) % 60;
+        if self.job.is_some() && self.phase % 2 == 0 && !self.idle() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.status), None, false);
+            }
+        }
+        if self.idle() {
             let current = unsafe { GetForegroundWindow() };
             if current != self.hwnd && !current.is_invalid() {
                 self.previous = current;
             }
         }
-        while let Some(update) = self.job.as_ref().and_then(|(_, rx, _)| rx.try_recv().ok()) {
+        while let Some((_, rx, _)) = self.job.as_ref() {
+            let update = match rx.try_recv() {
+                Ok(update) => update,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Update::Finished(Err("Session worker exited".into()))
+                }
+            };
             let cancelled = self
                 .job
                 .as_ref()
@@ -529,18 +849,26 @@ impl Bar {
                 continue;
             }
             match update {
+                Update::Event(FrontendEvent::Preparing) => set(self.status, "Starting mic"),
                 Update::Event(FrontendEvent::Listening) => set(self.status, "Listening"),
                 Update::Event(FrontendEvent::Working) => set(self.status, "Working"),
                 Update::Speaking => set(self.status, "Speaking"),
                 Update::Event(FrontendEvent::Speak(_)) => {}
-                Update::Event(FrontendEvent::Transcript(words)) => set(self.task, &words),
+                Update::Event(FrontendEvent::Transcript(words)) => set(self.reply, &words),
+                Update::Event(FrontendEvent::Notice(message)) => self.notice(&message),
+                Update::Event(FrontendEvent::FollowUp(send)) => {
+                    self.follow = Some(send);
+                    set(self.status, "Your turn");
+                    self.expanded = true;
+                    self.layout();
+                }
                 Update::Event(FrontendEvent::Reply(words)) => {
                     let mut reply = get(self.reply);
                     if !reply.is_empty() {
                         reply.push_str("\r\n");
                     }
                     reply.push_str(&words);
-                    self.notice(&reply);
+                    set(self.reply, &reply);
                 }
                 Update::Consent(text, answer) => {
                     self.consent = Some(answer);
@@ -552,16 +880,18 @@ impl Bar {
                     set(self.status, "Share?");
                 }
                 Update::Finished(result) => {
+                    let cancelled = cancelled
+                        || result.as_ref().err().map(String::as_str)
+                            == Some(freefall_client_core::session::STOPPED_DURING_PROMPT);
                     if let Some((_, _, worker)) = self.job.take() {
                         let _ = worker.join();
                     }
                     self.consent = None;
-                    set(self.send, "Send");
-                    for control in [self.mic, self.expand, self.app, self.mode, self.task, self.send] {
-                        unsafe {
-                            let _ = EnableWindow(control, true);
-                        }
+                    self.follow = None;
+                    if !get(self.reply).is_empty() && !cancelled {
+                        self.expanded = true;
                     }
+                    self.layout();
                     set(
                         self.status,
                         if cancelled {
@@ -591,6 +921,10 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         if msg == WM_NCDESTROY {
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        if msg == WM_DRAWITEM && lp.0 != 0 {
+            paint_button(&*(lp.0 as *const DRAWITEMSTRUCT));
+            return LRESULT(1);
+        }
         let handled = BAR
             .try_with(|slot| {
                 let Ok(mut slot) = slot.try_borrow_mut() else {
@@ -605,23 +939,66 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             PostQuitMessage(0);
                         }
                     }
+                    WM_TIMER if wp.0 == 2 => bar.layout(),
                     WM_TIMER => bar.tick(),
+                    RELOCATE => {
+                        bar.left = !bar.left;
+                        bar.layout();
+                    }
+                    WM_ERASEBKGND => return Some(LRESULT(1)),
+                    WM_PAINT => {
+                        let mut ps = PAINTSTRUCT::default();
+                        let dc = BeginPaint(hwnd, &mut ps);
+                        let mut rect = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let px = |n| n * GetDpiForWindow(hwnd) as i32 / 96;
+                        FillRect(dc, &rect, bar.black);
+                        rounded(
+                            dc,
+                            rect,
+                            px(if bar.expanded { 21 } else { 27 }),
+                            BLACK,
+                            COLORREF(0x3b3939),
+                        );
+                        if bar.expanded {
+                            let panel = RECT {
+                                left: px(8),
+                                top: px(53),
+                                right: rect.right - px(8),
+                                bottom: px(94),
+                            };
+                            rounded(dc, panel, px(14), INPUT, COLORREF(0x3f3c3c));
+                            if bar.consent.is_some() {
+                                let mut title: Vec<u16> = "Share with the planner?".encode_utf16().collect();
+                                let mut label = RECT { left: px(20), ..panel };
+                                SetBkMode(dc, TRANSPARENT);
+                                SetTextColor(dc, WHITE);
+                                let old = SelectObject(dc, bar.font.into());
+                                DrawTextW(dc, &mut title, &mut label, DT_VCENTER | DT_SINGLELINE);
+                                SelectObject(dc, old);
+                            }
+                        }
+                        let _ = EndPaint(hwnd, &ps);
+                    }
                     WM_DPICHANGED => bar.layout(),
-                    WM_MOUSEACTIVATE if !bar.expanded || bar.job.is_some() => {
+                    WM_MOUSEACTIVATE if !bar.expanded || !bar.idle() => {
                         return Some(LRESULT(MA_NOACTIVATE as isize));
                     }
                     WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
                         let dc = HDC(wp.0 as _);
-                        SetTextColor(dc, if HWND(lp.0 as _) == bar.status { ORANGE } else { WHITE });
+                        SetTextColor(dc, WHITE);
+                        if HWND(lp.0 as _) == bar.task {
+                            SetBkColor(dc, INPUT);
+                            return Some(LRESULT(bar.field.0 as isize));
+                        }
                         SetBkColor(dc, BLACK);
                         return Some(LRESULT(bar.black.0 as isize));
                     }
                     WM_COMMAND => match wp.0 & 0xffff {
                         MIC => bar.start(true),
-                        EXPAND => {
-                            bar.expanded = !bar.expanded;
-                            bar.layout();
-                            if bar.expanded && bar.job.is_none() {
+                        EXPAND if bar.idle() => {
+                            bar.toggle();
+                            if bar.expanded && bar.idle() {
                                 let _ = SetForegroundWindow(hwnd);
                                 let _ = SetActiveWindow(hwnd);
                                 let _ = SetFocus(Some(bar.task));
@@ -631,7 +1008,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         }
                         STOP => bar.cancel(),
                         SEND if bar.consent.is_some() => {
-                            let accepted = bar.restore_target(bar.mode() == 3);
+                            let accepted = bar.restore_target(bar.mode == 3);
                             if let Some(answer) = bar.consent.take() {
                                 let _ = answer.send(accepted);
                             }
@@ -642,17 +1019,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             bar.layout();
                         }
                         SEND => bar.start(false),
-                        MODE if wp.0 >> 16 == CBN_SELCHANGE as usize && bar.job.is_none() => {
-                            set(
-                                bar.scope,
-                                if bar.mode() == 3 {
-                                    "Drive: primary screen"
-                                } else {
-                                    ["Preview", "Guide", "Background"][bar.mode()]
-                                },
-                            );
-                            bar.layout();
-                        }
+                        MODE => bar.pick(),
                         _ => return None,
                     },
                     _ => return None,
@@ -665,7 +1032,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
 }
 
-pub fn run() -> Result<(), String> {
+fn create() -> Result<HWND, String> {
     super::init()?;
     // SAFETY: this thread owns the window and pumps its messages until its worker exits.
     unsafe {
@@ -698,12 +1065,20 @@ pub fn run() -> Result<(), String> {
             None,
         )
         .map_err(err)?;
+        Ok(hwnd)
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    let hwnd = create()?;
+    unsafe {
         if let Err(error) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
             let _ = DestroyWindow(hwnd);
             return Err(format!("Could not exclude the voice bar from capture: {error}"));
         }
         let mut bar = Bar::new(hwnd)?;
         bar.layout();
+        HANDLE.store(hwnd.0 as isize, Ordering::Release);
         BAR.with(|state| *state.borrow_mut() = Some(bar));
         SetTimer(Some(hwnd), 1, 50, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -712,8 +1087,7 @@ pub fn run() -> Result<(), String> {
             let task_key = msg.message == WM_KEYDOWN
                 && BAR.with(|slot| {
                     let slot = slot.borrow();
-                    slot.as_ref()
-                        .is_some_and(|bar| msg.hwnd == bar.task && bar.job.is_none())
+                    slot.as_ref().is_some_and(|bar| msg.hwnd == bar.task && bar.idle())
                 });
             if task_key && msg.wParam.0 == 13 {
                 SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(SEND)), None);
@@ -724,11 +1098,11 @@ pub fn run() -> Result<(), String> {
         }
         if let Some(mut bar) = BAR.with(|slot| slot.borrow_mut().take()) {
             bar.cancel();
-            for button in [bar.mic, bar.expand, bar.stop, bar.send] {
-                button_icon(button, None, 0);
-            }
+            HANDLE.store(0, Ordering::Release);
             let _ = KillTimer(Some(hwnd), 1);
             let _ = DestroyWindow(hwnd);
+            let _ = DeleteObject(bar.small.into());
+            let _ = DeleteObject(bar.field.into());
             let _ = DeleteObject(bar.black.into());
             let _ = DeleteObject(bar.font.into());
         }
@@ -739,6 +1113,53 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Windows desktop layout check on synthetic data"]
+    fn render_voice_bar() {
+        use std::time::{Duration, Instant};
+        let hwnd = create().unwrap();
+        unsafe {
+            let mut bar = Bar::new(hwnd).unwrap();
+            bar.mode = 3;
+            set(bar.status, "Listening");
+            set(bar.task, "Compare reviews of Doomsday");
+            bar.layout();
+            BAR.with(|state| *state.borrow_mut() = Some(bar));
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut expanded = false;
+            while Instant::now() < until {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    if message.message == WM_QUIT {
+                        break;
+                    }
+                    if message.message != WM_COMMAND
+                        && message.message != WM_LBUTTONDOWN
+                        && message.message != WM_LBUTTONUP
+                    {
+                        DispatchMessageW(&message);
+                    }
+                }
+                if !expanded && until.duration_since(Instant::now()) < Duration::from_secs(5) {
+                    expanded = true;
+                    BAR.with(|state| {
+                        let mut slot = state.borrow_mut();
+                        let bar = slot.as_mut().unwrap();
+                        bar.expanded = true;
+                        bar.layout();
+                        assert_eq!(get(bar.task), "Compare reviews of Doomsday");
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            BAR.with(|state| {
+                state.borrow_mut().take();
+            });
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn icons_draw_visible_marks_at_normal_and_high_dpi() {

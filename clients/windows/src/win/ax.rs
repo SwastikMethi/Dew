@@ -227,6 +227,7 @@ impl Accessibility for WinAx {
             }
         }
         let pid = probe::owner_of(hwnd).0;
+        if super::bar::active() && pid == std::process::id() { return None; }
         let start_time = probe::start_time(pid)?;
         Some((TargetBinding { pid, start_time }, hwnd.0 as isize))
     }
