@@ -48,6 +48,16 @@ def test_record_only_the_request_and_portable_references():
     assert all(cmd.args["table"] == "table2" for cmd in commands)
 
 
+def test_a_windows_or_linux_client_button_is_recorded_and_replayed():
+    rec = Recording("send the message", "FixtureApp")
+    button = dict(SEND, n=4, role="button")
+    rec.acknowledge(command("press #4", button))
+    plan = Routine.read(json.loads(json.dumps(rec.candidate("done").payload())))
+    assert plan.steps[0].payload() == dict(action="press", role="button", label="Send")
+    live = table(dict(button, n=2), seq=2)
+    assert plan.steps[0].resolve(live, plan.request).raw == "press #2"
+
+
 @pytest.mark.parametrize("status", ["asked", "stopped", "error", "timeout", "unverified", "max_turns"])
 def test_only_successful_nonempty_tasks_are_candidates(status):
     assert search().candidate(status) is None
