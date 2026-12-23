@@ -71,7 +71,7 @@
       "additionalProperties": false,
       "properties": {
         "type": {"enum": [
-          "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
+          "session.create", "terra.trace", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
@@ -85,6 +85,7 @@
       },
       "allOf": [
         {"if": {"properties": {"type": {"const": "session.create"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/SessionCreate"}}}},
+        {"if": {"properties": {"type": {"const": "terra.trace"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TerraTrace"}}}},
         {"if": {"properties": {"type": {"const": "input.text.append"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputTextAppend"}}}},
         {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/Empty"}}}},
         {"if": {"properties": {"type": {"const": "computer.command.results"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/CommandResults"}}}},
@@ -168,11 +169,19 @@
       },
       "examples": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1.25, "origin": [-1920, 0]}]
     },
+    "TerraTrace": {
+      "x-events": ["terra.trace"], "x-direction": "client-to-brain",
+      "type": "object", "required": ["event", "text"], "additionalProperties": false,
+      "properties": {"event": {"enum": ["playback", "reply", "shortcut", "notice", "answer"]}, "text": {"type": "string"}},
+      "examples": [{"event": "playback", "text": "completed"}]
+    },
     "InputTextAppend": {
       "x-events": ["input.text.append"], "x-direction": "client-to-brain", "x-swift": "InputTextAppend",
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {
         "text": {"type": "string"},
+        "source": {"enum": ["voice", "typed"]},
+        "terra_voice": {"type": "boolean"},
         "routine_only": {"type": "boolean", "description": "Explicit Run button. Reject if the named routine is absent. Never treat the name as a new planner prompt."},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."},
         "spoken": {"type": "boolean", "description": "true: the app transcribed a push to talk on device after the brain answered error speech_fallback. Handled like the brain's own transcript: noise tags dropped, a stop word stops, the pointer from input.audio.end is kept. Never with replay or routine_only."}

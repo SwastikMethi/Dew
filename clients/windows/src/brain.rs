@@ -55,6 +55,14 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // A brain given an owner token serves only the app holding it.
         // The brain reads it once and removes it from its environment.
         .env(owner::TOKEN_ENV, token);
+    if std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1")
+        && std::env::args_os().any(|a| a == "--bar")
+    {
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            cmd.arg("--runs-dir").arg(Path::new(&home).join(".freefall/terra-logs"))
+                .env("FREEFALL_BAR_LOG", "1");
+        }
+    }
     cmd
 }
 

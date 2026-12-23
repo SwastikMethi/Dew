@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from codecs import BOM_UTF8
@@ -46,6 +47,75 @@ class Telemetry:
         if self._fh:
             self._fh.close()
             self._fh = None
+
+
+class TerraLog(Telemetry):
+    """Allow only diagnostic scalars. Never serialize context, frames or element tables."""
+    fields = set(("task_id turn cmd_id confirm_id source mode state text raw line error status reason "
+                  "summary outcome risk verdict approved duration_ms ttft_ms frame_seq commands "
+                  "frontmost_app code message instant result said elapsed_ms").split())
+    sensitive = re.compile(r"(?i)password|passcode|secret|bearer|cookie|authorization|api.?key|token|"
+                           r"\b(pin|otp|cvv|type|paste|insert)\b|[\w.+-]+@|\d(?:[ -]?\d){12,}")
+
+    def __init__(self, runs_dir, clock, session_id):
+        super().__init__(runs_dir, clock, session_id, enabled=False)
+        self.failed = self.warned = False
+        self.task = self.turn = None
+        self.next_cleanup = 0
+        try:
+            folder = Path(runs_dir)
+            if any(x.is_symlink() or getattr(x, "is_junction", lambda: False)()
+                   for x in (folder, *folder.parents)):
+                raise OSError("redirected log directory")
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "nt":
+                import subprocess
+                acl = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
+                subprocess.run([acl, str(folder), "/inheritance:r", "/grant:r",
+                                f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}:(OI)(CI)F"],
+                               capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.path = folder / f"terra-{session_id}.jsonl"
+            self._fh = self.path.open("x", encoding="utf-8")
+            self.enabled = True
+            self.event("session_start")
+        except Exception:
+            self.failed = True
+
+    def event(self, type_, **fields):
+        from .redact import redact
+        if self.failed:
+            return
+        try:
+            now = time.time()
+            if now >= self.next_cleanup:
+                self.next_cleanup = now + 86400
+                for f in self.path.parent.glob("terra-s_*.jsonl"):
+                    if (re.fullmatch(r"terra-s_[0-9a-f]{32}\.jsonl", f.name)
+                            and not f.is_symlink() and f.is_file() and f != self.path
+                            and f.stat().st_mtime < now - 30 * 86400):
+                        f.unlink(missing_ok=True)
+            if type_ in ("input", "task_start"):
+                self.task, self.turn = fields.get("task_id"), None
+            if type_ == "turn":
+                self.turn = fields.get("turn")
+            data = dict(session=self.session_id, timestamp=now, task_id=self.task, turn=self.turn)
+            for key in self.fields & fields.keys():
+                value = fields[key]
+                if isinstance(value, str):
+                    value = "[redacted]" if self.sensitive.search(value) else redact(value)[:4096]
+                elif not isinstance(value, (int, float, bool)):
+                    continue
+                data[key] = value
+            super().event(type_, **data)
+        except Exception:
+            self.failed = True
+
+    def close(self):
+        self.event("session_end")
+        try:
+            super().close()
+        except OSError:
+            self.failed = True
 
 
 class RunRecordError(ValueError):

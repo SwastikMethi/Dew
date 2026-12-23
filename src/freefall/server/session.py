@@ -390,9 +390,23 @@ class Session:
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
-            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+            import os
+            from ..telemetry import TerraLog
+            writer = TerraLog if os.getenv("FREEFALL_BAR_LOG") == "1" else Telemetry
+            self.telemetry = writer(cfg.runs_dir, self.clock, session_id=self.id)
+
+    def trace_bar(self, kind, **fields):
+        from ..telemetry import TerraLog
+        if isinstance(self.telemetry, TerraLog):
+            self.telemetry.event(kind, **fields)
 
     async def emit(self, kind, **data):
+        log = self.telemetry
+        if getattr(log, "failed", False) and not log.warned and kind != "session.created":
+            log.warned = True
+            await self.emit("computer.label.updated", label="Terra logging unavailable")
+        if kind in ("error", "task.updated", "computer.safety.finished", "confirm.request", "say"):
+            self.trace_bar(kind, **data)
         if self.ws is not None:
             await self.ws.send(
                 json.dumps(
@@ -795,7 +809,11 @@ class Session:
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
+            case "terra.trace":
+                if self.owner and d.get("event") in ("playback", "reply", "shortcut", "notice", "answer"):
+                    self.trace_bar(d["event"], text=d.get("text"))
             case "input.text.append":
+                self.trace_bar("input", text=d.get("text"), source=d.get("source", "typed"))
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
                     raise ValueError("invalid replay flag")
@@ -849,6 +867,7 @@ class Session:
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
                         self.resolve(current, r)
             case "confirm.reply":
+                self.trace_bar("confirm.reply", confirm_id=d.get("confirm_id"), approved=d.get("approved"))
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":

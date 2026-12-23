@@ -321,6 +321,7 @@ pub fn run_with_frontend(
     let mut talk = interactive && text == "/talk";
     let mut voice = talk || (interactive && text == "/voice");
     let portable = std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
+    c.bar = frontend.is_some() && portable;
     let bar_voice_policy = frontend.is_some()
         && portable
         && created.provider.as_deref() == Some("chatgpt:gpt-6.1-terra");
@@ -371,7 +372,7 @@ pub fn run_with_frontend(
         c.routine = None;
         // The verified Terra brain uses this request path for its voice confirmation rules.
         c.direct_voice = (voice && portable) || bar_voice_policy;
-        c.send_text(&request)?;
+        c.send_request(&request, voice)?;
         let spoken = voice;
         voice = talk;
         let start = Instant::now();
@@ -560,7 +561,13 @@ fn finish_audio<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, au
         if c.voice_pending() {
             audio.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
-        match audio.finished.recv_timeout(Duration::from_millis(25)) {
+        let result = audio.finished.recv_timeout(Duration::from_millis(25));
+        if !matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+            c.trace("playback", if audio.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                "interrupted"
+            } else if matches!(result, Ok(Ok(()))) { "completed" } else { "failed" });
+        }
+        match result {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(_)) if audio.cancel.load(std::sync::atomic::Ordering::Acquire) => return Ok(()),
             Ok(Err(error)) => {
@@ -670,6 +677,7 @@ fn drive_talk<T: Transport>(
         notify(frontend, FrontendEvent::Transcript(words.clone()));
         notify(frontend, FrontendEvent::Working);
         if close_window_request(&words) {
+            c.trace("shortcut", &words);
             match c.close_current_window() {
                 Ok(()) => report(frontend, output, "Sent Alt+F4 to the current window.".into()),
                 Err(reason) => report(frontend, output, format!("Could not close the current window. {reason}")),
@@ -684,7 +692,7 @@ fn drive_talk<T: Transport>(
         if !c.capture_once()? {
             return Err("Drive stopped because capture failed".into());
         }
-        c.send_text(&request)?;
+        c.send_request(&request, true)?;
         let start = Instant::now();
         let outcome = wait_for_task(c, Some(&request), None, budget, || start.elapsed(), output, frontend);
         let sentences = std::mem::take(&mut c.said);
@@ -997,9 +1005,10 @@ fn wait_for_task<T: Transport>(
                         }
                     }
                     if playing.is_none() && c.said.len() == *count + 1 {
-                        let text = &c.said[*count];
+                        let text = c.said[*count].clone();
+                        c.trace("reply", &text);
                         notify(frontend, FrontendEvent::Reply(text.clone()));
-                        playing = Some(enqueue(frontend, text));
+                        playing = Some(enqueue(frontend, &text));
                         *count += 1;
                     }
                 }

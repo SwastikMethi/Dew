@@ -4,6 +4,7 @@ import Foundation
 public enum EventType {
     // client -> brain
     public static let sessionCreate = "session.create"
+    public static let terraTrace = "terra.trace"
     public static let inputTextAppend = "input.text.append"
     public static let inputAudioEnd = "input.audio.end"
     public static let commandResults = "computer.command.results"
