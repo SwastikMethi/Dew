@@ -247,6 +247,87 @@ fn listen(script: &str) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_string())
 }
 
+/// Keeps one model loaded on the speech thread, with SAPI recovery before playback.
+#[derive(Default)]
+pub(super) struct BarVoice {
+    engine: Option<(std::process::Child, mpsc::Receiver<String>)>,
+    use_sapi: bool,
+}
+
+impl BarVoice {
+    fn start() -> Option<(std::process::Child, mpsc::Receiver<String>)> {
+        let exe = std::env::current_exe().ok()?;
+        let root = exe.parent()?.parent()?;
+        let runtime = root.join("tts-runtime");
+        let model = root.join("voice-models/kokoro");
+        if !runtime.is_dir() || !model.join("kokoro-v1.0.int8.onnx").is_file()
+            || !model.join("voices-v1.0.bin").is_file() {
+            return None;
+        }
+        let mut child = Command::new(crate::brain::bundled_python(&exe)?)
+            .args(["-I", "-B", "-u", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
+            .arg(runtime).arg(model)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().ok()?;
+        let out = child.stdout.take().expect("piped audio status");
+        let (tx, rx) = mpsc::sync_channel(2);
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() { break; }
+            }
+        });
+        Some((child, rx))
+    }
+
+    fn stop(&mut self) {
+        if let Some((mut child, _)) = self.engine.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub(super) fn speak(&mut self, words: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
+        if cancelled() { return Ok(()); }
+        if !self.use_sapi && self.engine.is_none() {
+            self.engine = Self::start();
+            self.use_sapi = self.engine.is_none();
+        }
+        let esc = monitor::escapes();
+        let started = Instant::now();
+        let mut played = false;
+        if let Some((child, events)) = &mut self.engine {
+            let request = serde_json::to_string(words).map_err(|e| e.to_string())?;
+            let input = child.stdin.as_mut().expect("piped audio input");
+            if words.len() <= 4000 && writeln!(input, "{request}").is_ok() {
+                while started.elapsed() < Duration::from_secs(120) {
+                    if cancelled() || interrupted(esc) {
+                        self.stop();
+                        return Err("Playback stopped".into());
+                    }
+                    match events.recv_timeout(Duration::from_millis(25)) {
+                        Ok(state) if state == "DONE" && played => return Ok(()),
+                        Ok(state) if state == "PLAYING" => played = true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        _ => break,
+                    }
+                }
+            }
+            self.stop();
+            self.use_sapi = true;
+        }
+        if played {
+            return Err("Local playback ended early".into());
+        }
+        if interrupted(esc) { return Err("Playback stopped".into()); }
+        speak_until(words, cancelled)
+    }
+}
+
+impl Drop for BarVoice {
+    fn drop(&mut self) { self.stop(); }
+}
+
 pub fn speak(text: &str) -> Result<(), String> {
     speak_until(text, || false)
 }

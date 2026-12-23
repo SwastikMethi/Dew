@@ -767,10 +767,11 @@ impl Bar {
             let speech_ui = tx.clone();
             let audio = std::thread::spawn(move || {
                 let init = super::init();
+                let mut voice = super::audio::BarVoice::default();
                 while let Ok((words, done)) = playback.recv() {
                     let _ = speech_ui.send(Update::Speaking);
                     let result = init.clone().and_then(|()| {
-                        super::audio::speak_until(&words, || speech_stop.load(Ordering::Acquire))
+                        voice.speak(&words, || speech_stop.load(Ordering::Acquire))
                     });
                     let _ = done.send(result);
                 }
