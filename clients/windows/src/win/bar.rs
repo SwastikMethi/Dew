@@ -456,7 +456,7 @@ impl Bar {
                 send: button(w!("Send"), SEND)?,
                 app: String::new(),
                 playback: None,
-                interruptible: false,
+                interruptible: true,
                 question: false,
                 cloud: false,
                 mode: 0,
@@ -544,8 +544,8 @@ impl Bar {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, checked(!self.cloud), 6, w!("Local AI voice (Kokoro)"));
             let _ = AppendMenuW(menu, checked(self.cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
-            let _ = AppendMenuW(menu, checked(!self.interruptible), 8, w!("Take turns (speakers)"));
-            let _ = AppendMenuW(menu, checked(self.interruptible), 9, w!("Interrupt by voice (Drive /talk, headset)"));
+            let _ = AppendMenuW(menu, checked(!self.interruptible), 8, w!("Take turns"));
+            let _ = AppendMenuW(menu, checked(self.interruptible), 9, w!("Interrupt by voice (/talk, echo control required)"));
             let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
             let mut pos = RECT::default();
             let _ = GetWindowRect(self.scope, &mut pos);
@@ -941,7 +941,7 @@ impl Bar {
                 }
                 Update::Event(FrontendEvent::Progress(label)) => {
                     // The brain also emits Listening for typed tasks. Only the local mic knows readiness.
-                    if !matches!(label.as_str(), "Listening" | "Paused" | "Voice paused") {
+                    if self.playback.is_none() && !matches!(label.as_str(), "Listening" | "Paused" | "Voice paused") {
                         set(self.status, &label);
                     }
                 }

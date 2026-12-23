@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
-from .sources import mic_chunks, read_wav
+from .sources import read_wav
 from .utterance import clean_transcript, heard_speech
-from .vad import EnergyVAD
+from .vad import EnergyVAD, rms_dbfs
 
 MODEL = Path(os.environ["FREEFALL_PARAKEET_MODEL"])
 _dll_handles = []
@@ -83,22 +83,6 @@ class Recognizer:
         return clean_transcript(str(text))
 
 
-async def listen() -> tuple[bytes, int]:
-    vad = EnergyVAD()
-    started = time.monotonic()
-    ready = False
-    async for pcm, rate in mic_chunks():
-        if not ready:
-            print("READY", file=sys.stderr, flush=True)
-            ready = True
-        if time.monotonic() - started >= 12 and not vad._active:
-            return b"", rate
-        for event in vad.feed(pcm, emit_speech=False):
-            if event.kind == "end":
-                return event.pcm, rate
-    return b"", 16000
-
-
 def emit_transcript(recognizer, pcm, rate, replies):
     started = time.monotonic()
     text = recognizer.transcribe(pcm, rate)
@@ -108,21 +92,41 @@ def emit_transcript(recognizer, pcm, rate, replies):
     print(json.dumps({"text": text}), file=replies, flush=True)
 
 
-async def stream(recognizer, replies):
+def stream(recognizer, replies, frames, continuous=True):
     vad = EnergyVAD()
     idle_since = time.monotonic()
     ready = False
-    async for pcm, rate in mic_chunks():
+    quiet_ms = 500
+    for pcm, rate, protected in frames:
         if not ready:
+            if continuous:
+                print(json.dumps({"ready": protected}), file=replies, flush=True)
             print("READY", file=sys.stderr, flush=True)
             ready = True
-        for event in vad.feed(pcm, emit_speech=False):
-            if event.kind == "start":
-                print('{"onset":true}', file=replies, flush=True)
-            elif event.kind == "end":
-                await asyncio.to_thread(emit_transcript, recognizer, event.pcm, rate, replies)
+        if pcm is None:
+            # Never splice the ends of an utterance across playback or a lost packet.
+            if vad._active:
                 idle_since = time.monotonic()
+                print('{"text":""}', file=replies, flush=True)
+                if not continuous:
+                    return
+            vad = EnergyVAD()
+            quiet_ms = 0
+        elif quiet_ms < 500:
+            quiet_ms = quiet_ms + 30 if rms_dbfs(pcm) < vad.min_db else 0
+        else:
+            for event in vad.feed(pcm, emit_speech=False):
+                if event.kind == "start" and continuous:
+                    print('{"onset":true}', file=replies, flush=True)
+                elif event.kind == "end":
+                    emit_transcript(recognizer, event.pcm, rate, replies)
+                    if not continuous:
+                        return
+                    idle_since = time.monotonic()
         if not vad._active and time.monotonic() - idle_since >= 12:
+            if not continuous:
+                print('{"text":""}', file=replies, flush=True)
+                return
             print('{"idle":true}', file=replies, flush=True)
             idle_since = time.monotonic()
 
@@ -143,14 +147,20 @@ def main() -> None:
         try:
             request = json.loads(line)
             continuous = request.get("stream") is True
+            if not continuous and "wav" in request:
+                emit_transcript(recognizer, *read_wav(request["wav"]), replies)
+                continue
+            from .windows_mic import DeviceChanged, mic_chunks
+
+            try:
+                with closing(mic_chunks()) as frames:
+                    stream(recognizer, replies, frames, continuous)
+            except DeviceChanged:
+                if not continuous:
+                    raise
+                print('{"reconnect":true}', file=replies, flush=True)
             if continuous:
-                asyncio.run(stream(recognizer, replies))
                 return
-            if "wav" in request:
-                pcm, rate = read_wav(request["wav"])
-            else:
-                pcm, rate = asyncio.run(listen())
-            emit_transcript(recognizer, pcm, rate, replies)
         except Exception as exc:
             log(f"error={type(exc).__name__}")
             print(json.dumps({"error": "Local speech failed"}), file=replies, flush=True)

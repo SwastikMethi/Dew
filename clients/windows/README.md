@@ -67,11 +67,16 @@ Use `/talk` at the initial task prompt for spoken follow-ups. The Terra portable
 build uses local Parakeet v3 for both commands. It tries CUDA first and switches
 to CPU automatically on failure. Other builds use Windows desktop recognition.
 Only text and normal screen context
-go to the selected planner. The microphone closes before the answer plays.
-Wait for Listening before speaking. In Terra portable Drive, `/talk` listens
+go to the selected planner. Wait for Listening before your first request.
+In Terra portable Drive, `/talk` listens
 while actions run. Say “Wait, use a new tab” to stop the current task and
-provide a correction. An unclear interruption asks you to repeat. The microphone
-pauses during spoken replies to prevent playback from becoming an instruction.
+provide a correction. An unclear interruption asks you to repeat. The Windows bar keeps
+listening through spoken replies in `/talk` when Windows reports active echo
+cancellation on the default microphone and can bind it to the default speakers.
+Speaking stops the reply and starts your next turn. When echo control is
+unavailable or you choose **Take turns**, the mic pauses during replies.
+Without echo control, Terra also drops mic audio during other playback on the
+default output. Use the same default output for all apps.
 Only completed transcripts go to Terra. In Drive `/talk`, say “Close the
 current window” by itself to send Alt+F4 directly. Windows can still ask you to
 save unsaved work. Drive and Background can act immediately.
