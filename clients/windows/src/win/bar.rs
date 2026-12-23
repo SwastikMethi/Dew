@@ -71,6 +71,14 @@ pub(super) fn avoid(point: POINT) -> Result<(), String> {
     Ok(())
 }
 
+// Keep the bottom centre fixed while the command box grows, including near screen edges.
+fn position(area: RECT, anchor: POINT, width: i32, height: i32) -> POINT {
+    POINT {
+        x: (anchor.x - width / 2).clamp(area.left, (area.right - width).max(area.left)),
+        y: (anchor.y - height).clamp(area.top, (area.bottom - height).max(area.top)),
+    }
+}
+
 fn motion_enabled() -> bool {
     let mut enabled = 0i32;
     unsafe {
@@ -351,7 +359,7 @@ struct Bar {
     question: bool,
     cloud: bool,
     mode: usize,
-    left: bool,
+    anchor: Option<POINT>,
     transition: Option<(std::time::Instant, bool)>,
     follow: Option<Sender<String>>,
     pause: Option<Sender<()>>,
@@ -460,7 +468,7 @@ impl Bar {
                 question: false,
                 cloud: false,
                 mode: 0,
-                left: false,
+                anchor: None,
                 transition: None,
                 follow: None,
                 pause: None,
@@ -611,6 +619,10 @@ impl Bar {
     }
 
     fn layout(&mut self) {
+        self.layout_at(false);
+    }
+
+    fn layout_at(&mut self, relocate: bool) {
         unsafe {
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let px = |v| v * dpi as i32 / 96;
@@ -638,16 +650,24 @@ impl Bar {
                 return;
             }
             let area = info.rcWork;
-            let x = if self.left {
-                area.left + px(24)
-            } else {
-                area.right - px(w + 24)
-            };
+            let inset = px(24) + px(w) / 2;
+            let right = area.right - inset;
+            let bottom = area.bottom - px(28);
+            if relocate {
+                let x = self.anchor.map_or(right, |point| point.x);
+                let left = area.left + inset;
+                self.anchor = Some(POINT {
+                    x: if x > (left + right) / 2 { left } else { right },
+                    y: bottom,
+                });
+            }
+            let anchor = self.anchor.unwrap_or(POINT { x: right, y: bottom });
+            let origin = position(area, anchor, px(w), px(h));
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                x.max(area.left),
-                (area.bottom - px(h + 28)).max(area.top),
+                origin.x,
+                origin.y,
                 px(w),
                 px(h),
                 SWP_NOACTIVATE,
@@ -1074,10 +1094,32 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     }
                     WM_TIMER if wp.0 == 2 => bar.layout(),
                     WM_TIMER => bar.tick(),
-                    RELOCATE => {
-                        bar.left = !bar.left;
+                    WM_NCHITTEST => {
+                        let mut point = POINT {
+                            x: lp.0 as i16 as i32,
+                            y: (lp.0 >> 16) as i16 as i32,
+                        };
+                        if ScreenToClient(hwnd, &mut point).as_bool() {
+                            let child = ChildWindowFromPointEx(hwnd, point, CWP_SKIPINVISIBLE);
+                            if child == hwnd || child == bar.status {
+                                return Some(LRESULT(HTCAPTION as isize));
+                            }
+                        }
+                        return None;
+                    }
+                    WM_MOVING if lp.0 != 0 => {
+                        let rect = &*(lp.0 as *const RECT);
+                        bar.anchor = Some(POINT { x: (rect.left + rect.right) / 2, y: rect.bottom });
+                        return Some(LRESULT(1));
+                    }
+                    WM_EXITSIZEMOVE => {
+                        let mut rect = RECT::default();
+                        if GetWindowRect(hwnd, &mut rect).is_ok() {
+                            bar.anchor = Some(POINT { x: (rect.left + rect.right) / 2, y: rect.bottom });
+                        }
                         bar.layout();
                     }
+                    RELOCATE => bar.layout_at(true),
                     WM_ERASEBKGND => return Some(LRESULT(1)),
                     WM_PAINT => {
                         let mut ps = PAINTSTRUCT::default();
@@ -1259,6 +1301,15 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_anchor_survives_expansion_and_clamps_to_work_area() {
+        let area = RECT { left: -1280, top: 0, right: 0, bottom: 720 };
+        let anchor = POINT { x: -500, y: 400 };
+        assert_eq!(position(area, anchor, 275, 54), POINT { x: -637, y: 346 });
+        assert_eq!(position(area, anchor, 398, 202), POINT { x: -699, y: 198 });
+        assert_eq!(position(area, POINT { x: -50, y: 50 }, 398, 202), POINT { x: -398, y: 0 });
+    }
 
     #[test]
     #[ignore = "Windows desktop layout check on synthetic data"]
