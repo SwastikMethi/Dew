@@ -214,6 +214,7 @@ pub enum FrontendEvent {
     VoiceActivity(bool),
     Scope(String),
     Reply(String),
+    TaskFinished(u64),
     Speak {
         words: String,
         done: std::sync::mpsc::Sender<Result<(), String>>,
@@ -968,6 +969,9 @@ fn wait_for_task<T: Transport>(
                 if (expected_title.is_none() && active_task.is_none()) || active_task.as_ref() == Some(&t.task_id) {
                     match t.state.as_str() {
                         "done" => {
+                            if let Some(id) = t.task_id.as_u64() {
+                                notify(frontend, FrontendEvent::TaskFinished(id));
+                            }
                             if let Some(audio) = playing { finish_audio(c, frontend, audio)?; }
                             return Ok(());
                         }

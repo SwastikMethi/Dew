@@ -304,7 +304,34 @@ thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
 }
 
+// Read only the current session's outcome from Freefall's existing MCP control channel.
+// An unavailable endpoint or an older server leaves the ordinary follow-up UI intact.
+fn needs_reply(port: u16, id: u64) -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpStream};
+    use serde_json::{Value, json};
+
+    let path = std::path::PathBuf::from(std::env::var_os("USERPROFILE")?)
+        .join(".freefall").join(format!("control-{port}.json"));
+    let mut data = Vec::new();
+    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut data).ok()?;
+    let endpoint: Value = serde_json::from_slice(&data).ok()?;
+    let control = u16::try_from(endpoint["port"].as_u64()?).ok()?;
+    let token = endpoint["token"].as_str()?;
+    let timeout = std::time::Duration::from_millis(200);
+    let mut conn = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, control).into(), timeout).ok()?;
+    conn.set_read_timeout(Some(timeout)).ok()?;
+    conn.set_write_timeout(Some(timeout)).ok()?;
+    writeln!(conn, "{}", json!({"op":"task_status", "id":id, "token":token})).ok()?;
+    data.clear();
+    conn.take(256 * 1024).read_to_end(&mut data).ok()?;
+    let reply: Value = serde_json::from_slice(&data).ok()?;
+    let task = &reply["value"];
+    Some(task["task_id"] == id && task["state"] == "done" && task["outcome"] == "needs_input")
+}
+
 enum Update {
+    NeedsReply,
     Event(FrontendEvent),
     Consent(String, Sender<bool>),
     Finished(Result<(), String>),
@@ -318,6 +345,7 @@ struct Bar {
     expand: HWND,
     stop: HWND,
     send: HWND,
+    question: bool,
     cloud: bool,
     mode: usize,
     left: bool,
@@ -424,6 +452,7 @@ impl Bar {
                 stop: button(w!("Stop"), STOP)?,
                 send: button(w!("Send"), SEND)?,
                 app: String::new(),
+                question: false,
                 cloud: false,
                 mode: 0,
                 left: false,
@@ -766,6 +795,7 @@ impl Bar {
         }
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let port = freefall_client_core::transport::loopback_addr(&args.brain).ok().map(|a| a.port());
         let cloud = self.cloud;
         let cancelled = stop.clone();
         let worker = std::thread::spawn(move || {
@@ -795,7 +825,11 @@ impl Bar {
             let frontend = crate::WindowFrontend {
                 stop: task_stop,
                 events: Box::new(move |e| {
-                    if let FrontendEvent::Speak { words, done, cancel } = e {
+                    if let FrontendEvent::TaskFinished(id) = e {
+                        if port.and_then(|p| needs_reply(p, id)) == Some(true) {
+                            let _ = reply.send(Update::NeedsReply);
+                        }
+                    } else if let FrontendEvent::Speak { words, done, cancel } = e {
                         let _ = speech.try_send((words, done, cancel));
                     } else {
                         let _ = reply.send(Update::Event(e));
@@ -899,7 +933,7 @@ impl Bar {
                 Update::Event(FrontendEvent::Preparing) => set(self.status, "Starting mic"),
                 Update::Event(FrontendEvent::Listening(tx)) => {
                     self.pause = Some(tx);
-                    set(self.status, "Listening");
+                    set(self.status, if self.question { "Reply by mic" } else { "Listening" });
                     self.layout();
                 }
                 Update::Event(FrontendEvent::Paused(tx)) => {
@@ -915,7 +949,10 @@ impl Bar {
                         }
                     }
                 }
+                Update::NeedsReply => self.question = true,
+                Update::Event(FrontendEvent::TaskFinished(_)) => {}
                 Update::Event(FrontendEvent::Working) => {
+                    self.question = false;
                     self.pause = None;
                     set(self.status, "Working");
                     self.layout();
@@ -927,7 +964,7 @@ impl Bar {
                 Update::Event(FrontendEvent::Notice(message)) => self.notice(&message),
                 Update::Event(FrontendEvent::FollowUp(send)) => {
                     self.follow = Some(send);
-                    set(self.status, "Your turn");
+                    set(self.status, if self.question { "Reply needed" } else { "Your turn" });
                     self.expanded = true;
                     self.layout();
                 }
@@ -949,6 +986,7 @@ impl Bar {
                     set(self.status, "Share?");
                 }
                 Update::Finished(result) => {
+                    self.question = false;
                     let cancelled = cancelled
                         || result.as_ref().err().map(String::as_str)
                             == Some(freefall_client_core::session::STOPPED_DURING_PROMPT);
