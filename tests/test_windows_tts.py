@@ -73,3 +73,44 @@ def test_cloud_rejects_redirects_and_bad_audio(monkeypatch):
         with pytest.raises(ValueError):
             wav(invalid)
     assert wav(bytes(48)).startswith(b"RIFF")
+
+
+@pytest.mark.parametrize("selection", ["local", "cloud"])
+def test_worker_recovers_offline_once(monkeypatch, capsys, selection):
+    import io
+    import sys
+    import types
+
+    import numpy as np
+
+    from freefall.audio import windows_tts as tts
+
+    played, attempts = [], []
+
+    class Engine:
+        def __init__(self, *_):
+            pass
+
+        def create(self, text, **kwargs):
+            return np.zeros(48), 24000
+
+    def offline(text, _):
+        attempts.append(text)
+        raise TimeoutError
+
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", ["worker", ".", ".", selection])
+    monkeypatch.setattr(sys, "stdin", io.StringIO('[1,"First. Second."]\n[2,"Third."]\n'))
+    monkeypatch.setattr(tts, "credential", lambda: "dummy")
+    monkeypatch.setattr(tts, "cloud_pcm", offline)
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", types.SimpleNamespace(Kokoro=Engine))
+    monkeypatch.setitem(sys.modules, "winsound", types.SimpleNamespace(
+        SND_MEMORY=4, SND_NODEFAULT=2, PlaySound=lambda audio, _: played.append(audio),
+    ))
+    tts.main()
+    assert attempts == (["First."] if selection == "cloud" else [])
+    assert len(played) == 3
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == (["LOCAL"] if selection == "cloud" else []) + [
+        "PLAYING 1 0", "PLAYING 1 1", "DONE 1 2", "PLAYING 2 0", "DONE 2 1",
+    ]
