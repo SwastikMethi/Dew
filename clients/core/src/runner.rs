@@ -373,10 +373,13 @@ pub fn run_with_frontend(
         let spoken = voice;
         voice = talk;
         let start = Instant::now();
-        let outcome = wait_for_task(&mut c, None, Duration::from_secs(a.seconds), || start.elapsed(), &mut output, &mut frontend);
+        let mut streamed = 0;
+        let early = (spoken && frontend.is_some() && c.cfg.mode == Mode::Guide).then_some(&mut streamed);
+        let outcome = wait_for_task(&mut c, None, early, Duration::from_secs(a.seconds), || start.elapsed(), &mut output, &mut frontend);
         // Exit: let go of anything the agent still holds (the Drop does it too,
         // for error paths; this one reports what was released).
         let released = c.release_input();
+        let failed_action = c.results.iter().any(|result| !result.ok);
         for r in c.results.drain(..) {
             if let Some(error) = &r.error {
                 notify(&mut frontend, FrontendEvent::Notice(error.clone()));
@@ -388,9 +391,9 @@ pub fn run_with_frontend(
                 r.error.as_deref().unwrap_or_default()
             ));
         }
-        let answer = c.said.join(" ");
-        for s in c.said.drain(..) {
-            if let Some(events) = frontend.as_deref_mut() {
+        let answer = c.said[streamed..].join(" ");
+        for (index, s) in c.said.drain(..).enumerate() {
+            if index >= streamed && let Some(events) = frontend.as_deref_mut() {
                 events(FrontendEvent::Reply(s.clone()));
             }
             output(format!("say: {s}"));
@@ -417,7 +420,7 @@ pub fn run_with_frontend(
         if !interactive || c.stopped() {
             return Ok(());
         }
-        if spoken && (talk || frontend.is_some()) {
+        if (streamed == 0 || !answer.is_empty()) && spoken && (talk || frontend.is_some()) && (frontend.is_none() || !failed_action) {
             speak(&mut c, &mut frontend, if answer.is_empty() { "Task finished." } else { &answer })?;
         }
         if talk {
@@ -518,21 +521,37 @@ fn report(frontend: &mut Frontend<'_>, output: &mut impl FnMut(String), message:
     output(message);
 }
 
-fn speak<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, answer: &str) -> Result<(), String> {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+struct Playback {
+    finished: std::sync::mpsc::Receiver<Result<(), String>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn enqueue(frontend: &mut Frontend<'_>, answer: &str) -> Playback {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done, finished) = std::sync::mpsc::channel();
+    notify(frontend, FrontendEvent::Speak { words: answer.into(), done, cancel: cancel.clone() });
+    Playback { finished, cancel }
+}
+
+fn speak<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, answer: &str) -> Result<(), String> {
     if frontend.is_none() {
         return c.speak(answer);
     }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (done, finished) = mpsc::channel();
-    notify(frontend, FrontendEvent::Speak { words: answer.into(), done, cancel: cancel.clone() });
+    let audio = enqueue(frontend, answer);
+    finish_audio(c, frontend, audio)
+}
+
+fn finish_audio<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, audio: Playback) -> Result<(), String> {
+    use std::sync::mpsc;
     loop {
-        if let Err(error) = c.finish_prompt() {
-            cancel.store(true, Ordering::Release);
-            return Err(error);
-        }
-        match finished.recv_timeout(Duration::from_millis(25)) {
+        c.finish_prompt()?;
+        match audio.finished.recv_timeout(Duration::from_millis(25)) {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
                 notify(frontend, FrontendEvent::Notice(error));
@@ -622,7 +641,7 @@ fn drive_talk<T: Transport>(
         }
         c.send_text(&request)?;
         let start = Instant::now();
-        let outcome = wait_for_task(c, Some(&request), budget, || start.elapsed(), output, frontend);
+        let outcome = wait_for_task(c, Some(&request), None, budget, || start.elapsed(), output, frontend);
         let sentences = std::mem::take(&mut c.said);
         let failed_action = c.results.iter().any(|result| !result.ok);
         for result in c.results.drain(..) {
@@ -888,12 +907,14 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     expected_title: Option<&str>,
+    mut streamed: Option<&mut usize>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     output: &mut impl FnMut(String),
     frontend: &mut Frontend<'_>,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut playing: Option<Playback> = None;
     let mut active_task = None;
     let mut failure = None;
     loop {
@@ -917,13 +938,39 @@ fn wait_for_task<T: Transport>(
                     output(clean);
                 }
             }
+            // Guide cannot issue desktop actions. Other modes must wait for acknowledgements.
+            Some(BrainEvent::Say(_)) if active_task.is_some() && failure.is_none() => {
+                if let Some(count) = streamed.as_deref_mut() {
+                    if let Some(audio) = &playing {
+                        match audio.finished.try_recv() {
+                            Ok(Ok(())) => playing = None,
+                            Ok(Err(error)) => {
+                                notify(frontend, FrontendEvent::Notice(error));
+                                streamed = None;
+                                playing = None;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if playing.is_none() && c.said.len() == *count + 1 {
+                        let text = &c.said[*count];
+                        notify(frontend, FrontendEvent::Reply(text.clone()));
+                        playing = Some(enqueue(frontend, text));
+                        *count += 1;
+                    }
+                }
+            }
             Some(BrainEvent::TaskUpdated(t)) => {
                 if t.state == "active" && expected_title.is_none_or(|title| title == t.title) && active_task.is_none() {
                     active_task = Some(t.task_id.clone());
                 }
                 if (expected_title.is_none() && active_task.is_none()) || active_task.as_ref() == Some(&t.task_id) {
                     match t.state.as_str() {
-                        "done" => return Ok(()),
+                        "done" => {
+                            if let Some(audio) = playing { finish_audio(c, frontend, audio)?; }
+                            return Ok(());
+                        }
                         "stopped" => return Err(failure.unwrap_or_else(|| "task stopped".into())),
                         _ => {}
                     }
@@ -1287,9 +1334,37 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
+            let outcome = wait_for_task(&mut c, None, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn guide_streams_before_done_and_does_not_repeat() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        for (i, (kind, data)) in [
+            (ev::SESSION_CREATED, json!({"session":"s_1","brain":"test"})),
+            (ev::TASK_UPDATED, json!({"task_id":1,"state":"active","title":"read"})),
+            (ev::SAY, json!({"text":"A sentence."})),
+        ].iter().enumerate() {
+            brain.send_text(encode(kind, Some("s_1"), 0.0, i as u64 + 1, data)).unwrap();
+        }
+        c.start(Duration::from_secs(1)).unwrap();
+        let mut ui = |event| if let FrontendEvent::Speak { done, .. } = event {
+            done.send(Ok(())).unwrap();
+            brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 4,
+                &json!({"task_id":1,"state":"done","title":"read"}))).unwrap();
+        };
+        let mut streamed = 0;
+        let start = Instant::now();
+        wait_for_task(&mut c, None, Some(&mut streamed), Duration::from_secs(2),
+            || start.elapsed(), &mut |_| {}, &mut Some(&mut ui)).unwrap();
+        assert_eq!(streamed, 1);
+        assert!(c.said[streamed..].is_empty());
     }
 
     #[test]
@@ -1313,7 +1388,7 @@ mod tests {
             }
             c.start(Duration::from_secs(1)).unwrap();
             let started = Instant::now();
-            let result = wait_for_task(&mut c, expected, Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
+            let result = wait_for_task(&mut c, expected, None, Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
             assert_eq!(result, Err(reason.into()));
         }
     }
@@ -1337,7 +1412,7 @@ mod tests {
                 brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task)).unwrap();
             }
             let started = Instant::now();
-            let result = wait_for_task(&mut c, Some("same request"), Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
+            let result = wait_for_task(&mut c, Some("same request"), None, Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
             assert_eq!(result, if state == "done" { Ok(()) } else { Err("task stopped".into()) });
         }
     }
@@ -1373,7 +1448,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
+            let outcome = wait_for_task(&mut c, None, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);

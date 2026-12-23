@@ -252,6 +252,7 @@ fn listen(script: &str) -> std::io::Result<String> {
 pub(super) struct BarVoice {
     engine: Option<(std::process::Child, mpsc::Receiver<String>)>,
     use_sapi: bool,
+    turn: u64,
 }
 
 impl BarVoice {
@@ -297,7 +298,10 @@ impl BarVoice {
         let started = Instant::now();
         let mut played = false;
         if let Some((child, events)) = &mut self.engine {
-            let request = serde_json::to_string(words).map_err(|e| e.to_string())?;
+            self.turn += 1;
+            let turn = self.turn;
+            let mut seq = 0;
+            let request = serde_json::to_string(&(turn, words)).map_err(|e| e.to_string())?;
             let input = child.stdin.as_mut().expect("piped audio input");
             if words.len() <= 4000 && writeln!(input, "{request}").is_ok() {
                 while started.elapsed() < Duration::from_secs(120) {
@@ -306,8 +310,15 @@ impl BarVoice {
                         return Err("Playback stopped".into());
                     }
                     match events.recv_timeout(Duration::from_millis(25)) {
-                        Ok(state) if state == "DONE" && played => return Ok(()),
-                        Ok(state) if state == "PLAYING" => played = true,
+                        Ok(state) if state == format!("DONE {turn} {seq}") && played => return Ok(()),
+                        Ok(state) if state == format!("PLAYING {turn} {seq}") => {
+                            played = true;
+                            seq += 1;
+                        }
+                        Ok(state) if state.starts_with("PLAYING") || state.starts_with("DONE") => {
+                            self.stop();
+                            return Err("Unexpected speech sequence".into());
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         _ => break,
                     }
