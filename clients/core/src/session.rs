@@ -934,7 +934,7 @@ impl<T: Transport> Client<T> {
     pub fn finish_prompt(&mut self) -> Result<(), String> {
         if let Some(monitor) = &mut self.monitor {
             for e in monitor() {
-                if matches!(e.kind, safety::UserEventKind::KeyDown { escape: true })
+                if matches!(e.kind, safety::UserEventKind::KeyDown { escape: true } | safety::UserEventKind::Stop)
                     && self.on_user_event(e)? == Decision::KillAll
                 {
                     return Err("Stopped during prompt".into());

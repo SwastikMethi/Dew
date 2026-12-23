@@ -62,6 +62,10 @@ pub fn disclosure(a: &Args) -> String {
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     use freefall_client_core::consent;
+    #[cfg(windows)]
+    if args == ["--bar"] {
+        return runner::exit_code(win::bar::run());
+    }
     if cfg!(windows) && args == ["--settings"] {
         return runner::exit_code(consent::drive_settings());
     }
@@ -87,6 +91,10 @@ pub fn main() -> i32 {
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+    run_real_frontend(a, None, print)
+}
+
+fn run_real_frontend(a: &Args, frontend: Option<WindowFrontend>, print: impl FnMut(String)) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -112,7 +120,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print)
+        real(a, owner_token, frontend, print)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -122,6 +130,12 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         }),
         None => result.map_err(explain),
     }
+}
+
+struct WindowFrontend {
+    ask: freefall_client_core::consent::Ask,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    events: Box<dyn FnMut(runner::FrontendEvent)>,
 }
 
 /// "cannot reach the brain" alone does not say what to do: add how to start
@@ -135,25 +149,56 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(
+    a: &Args,
+    owner_token: Option<String>,
+    frontend: Option<WindowFrontend>,
+    output: impl FnMut(String),
+) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
+    if frontend.is_some() && target.is_some_and(|t| t.pid == std::process::id()) {
+        return Err("Select an app outside Terra".into());
+    }
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let (gate, stop, mut events) = match frontend {
+        Some(ui) => (Gate::window(ui.ask), Some(ui.stop), Some(ui.events)),
+        None => (Gate::terminal(a.yes), None, None),
+    };
+    let bar_drive = stop.is_some() && a.mode == freefall_client_core::protocol::Mode::Drive;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
-        user_events: Box::new(move || monitor.drain()),
+        user_events: Box::new(move || {
+            let mut events = monitor.drain();
+            if stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire))
+                || (bar_drive && win::bar::owns_foreground())
+            {
+                use freefall_client_core::safety::{UserEvent, UserEventKind};
+                events.push(UserEvent {
+                    kind: UserEventKind::Stop,
+                    tag: 0,
+                    t: 0.0,
+                });
+            }
+            events
+        }),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(gate.sharing(disclosure(a))),
         owner_token,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    match &mut events {
+        Some(events) => runner::run_with_frontend(CLIENT_NAME, a, backends, hooks, Some(events.as_mut()), output),
+        None => runner::run_with_output(CLIENT_NAME, a, backends, hooks, output),
+    }
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, _: Option<WindowFrontend>, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -201,7 +246,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, None, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

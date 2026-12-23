@@ -498,6 +498,12 @@ For models that use a 0–1000 grid, Guide scales each point of a pen or marker 
 While Freefall runs, it streams your screen to the model you pick, like other screen agents. The first time, one screen says so before any frame is sent: "Freefall sends your screen, your voice and the text of the app you are using to <provider>, while it is running." You accept it once. While it is connected, the menu bar shows what goes where: "Screen → OpenAI" while it works for you, "Shared with OpenAI when you ask" while idle, and "OpenRouter (Google model)" when a router passes your request on.
 
 This Windows source build adds terminal controls for Preview, Background,
+Guide and Drive. The optional **Floating bar** menu entry opens Terra's
+compact controls. Use **Type** to open the command box or **Mic** for one
+spoken request. **Stop** cancels work and closes the microphone. **Drive**
+requires the existing Windows opt-in and shares the primary screen.
+
+The original terminal also supports Preview, Background,
 Guide and Drive. [Windows setup and limits](clients/windows/README.md)
 covers the one-time Drive setting, sharing and follow-up commands.
 

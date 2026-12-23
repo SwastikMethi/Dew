@@ -116,7 +116,8 @@ echo Close sensitive windows first. Press Esc twice to stop.
 set "TERRA_APP="
 set "TERRA_TASK="
 set "TERRA_MODE=dry-run"
-"%SystemRoot%\System32\choice.exe" /c PBGDSQ /m "Preview, Background, Guide, Drive, Settings or Quit"
+"%SystemRoot%\System32\choice.exe" /c PBGDSQF /m "Preview, Background, Guide, Drive, Settings, Quit, or Floating bar"
+if errorlevel 7 goto bar
 if errorlevel 6 exit /b
 if errorlevel 5 goto settings
 if errorlevel 4 goto drive
@@ -128,6 +129,9 @@ if not defined TERRA_APP exit /b 0
 goto task
 :settings
 "%TERRA_CLIENT%" --settings
+goto menu
+:bar
+"%TERRA_CLIENT%" --bar
 goto menu
 :drive
 set "TERRA_MODE=drive"

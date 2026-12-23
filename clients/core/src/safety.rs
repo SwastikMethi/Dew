@@ -55,6 +55,7 @@ impl KillSwitch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
+    Stop,
     KeyDown { escape: bool },
     KeyUp,
     MouseDown,
@@ -94,6 +95,10 @@ impl InputArbiter {
         }
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
+        if e.kind == UserEventKind::Stop {
+            self.kill.trigger("Stop pressed");
+            return Decision::KillAll;
+        }
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
@@ -122,6 +127,7 @@ impl InputArbiter {
                 }
             }
             UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
+            UserEventKind::Stop => Decision::KillAll,
         }
     }
 }
@@ -161,6 +167,13 @@ pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_stop_works_without_pending_input() {
+        let mut arbiter = InputArbiter::new();
+        let event = UserEvent { kind: UserEventKind::Stop, tag: 0, t: 0.0 };
+        assert_eq!(arbiter.observe(event, false), Decision::KillAll);
+    }
 
     fn key(escape: bool, t: f64) -> UserEvent {
         UserEvent {

@@ -30,6 +30,7 @@ pub struct Gate {
     /// Shows the question and reads the answer. None: no one can answer
     /// (no terminal, end of input).
     ask: Ask,
+    instructions: &'static str,
     /// What is shared and how to stop, printed once the user said yes.
     sharing: Option<String>,
 }
@@ -45,8 +46,15 @@ impl Gate {
             path,
             yes,
             ask,
+            instructions: "Press Enter to accept, or type n and Enter to stop",
             sharing: None,
         }
+    }
+
+    pub fn window(ask: Ask) -> Self {
+        let mut gate = Self::new(default_path(), false, ask);
+        gate.instructions = "Choose Allow to continue or Stop to cancel";
+        gate
     }
 
     /// Print `line` (what is shared, how to stop) after the yes, not before
@@ -111,7 +119,8 @@ impl Gate {
             let question = format!(
                 "Freefall sends your screen, the text you type and the text of the app you use to {whom}, \
                  while this run lasts.{changed} No screen is sent before you accept. \
-                 Press Enter to accept, or type n and Enter to stop: "
+                 {}: ",
+                self.instructions
             );
             let answer = (self.ask)(&question);
             let yes = answer.as_deref().is_some_and(|a| {
