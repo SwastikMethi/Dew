@@ -308,6 +308,9 @@ pub fn run_with_frontend(
     if frontend.is_some() && !interactive {
         return Err("The voice bar requires the verified bundled brain".into());
     }
+    if frontend.is_some() {
+        c.enable_conversation_context()?;
+    }
     let mut request = text.clone();
     let mut talk = interactive && text == "/talk";
     let mut voice = talk || (interactive && text == "/voice");
