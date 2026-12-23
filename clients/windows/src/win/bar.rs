@@ -762,16 +762,16 @@ impl Bar {
             let reply = tx.clone();
             let prompt = tx.clone();
             let task_stop = cancelled.clone();
-            let (speech, playback) = std::sync::mpsc::sync_channel::<(String, Sender<Result<(), String>>)>(1);
+            let (speech, playback) = std::sync::mpsc::sync_channel::<(String, Sender<Result<(), String>>, Arc<AtomicBool>)>(1);
             let speech_stop = cancelled.clone();
             let speech_ui = tx.clone();
             let audio = std::thread::spawn(move || {
                 let init = super::init();
                 let mut voice = super::audio::BarVoice::default();
-                while let Ok((words, done)) = playback.recv() {
+                while let Ok((words, done, cancel)) = playback.recv() {
                     let _ = speech_ui.send(Update::Speaking);
                     let result = init.clone().and_then(|()| {
-                        voice.speak(&words, || speech_stop.load(Ordering::Acquire))
+                        voice.speak(&words, || cancel.load(Ordering::Acquire) || speech_stop.load(Ordering::Acquire))
                     });
                     let _ = done.send(result);
                 }
@@ -783,15 +783,8 @@ impl Bar {
             let frontend = crate::WindowFrontend {
                 stop: task_stop,
                 events: Box::new(move |e| {
-                    if let FrontendEvent::Speak(words) = e {
-                        let (done, wait) = channel();
-                        let result = speech.send((words, done))
-                            .map_err(|_| "Speech worker is unavailable".to_string())
-                            .and_then(|()| wait.recv().map_err(|_| "Speech worker stopped".to_string()))
-                            .and_then(|outcome| outcome);
-                        if let Err(reason) = result {
-                            let _ = reply.send(Update::Event(FrontendEvent::Notice(reason)));
-                        }
+                    if let FrontendEvent::Speak { words, done, cancel } = e {
+                        let _ = speech.try_send((words, done, cancel));
                     } else {
                         let _ = reply.send(Update::Event(e));
                     }
@@ -916,7 +909,7 @@ impl Bar {
                     self.layout();
                 }
                 Update::Speaking => set(self.status, "Speaking"),
-                Update::Event(FrontendEvent::Speak(_)) => {}
+                Update::Event(FrontendEvent::Speak { .. }) => {}
                 Update::Event(FrontendEvent::Transcript(words)) => self.notice(&words),
                 Update::Event(FrontendEvent::Notice(message)) => self.notice(&message),
                 Update::Event(FrontendEvent::FollowUp(send)) => {
