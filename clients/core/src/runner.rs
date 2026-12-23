@@ -312,6 +312,9 @@ pub fn run_with_frontend(
     let mut talk = interactive && text == "/talk";
     let mut voice = talk || (interactive && text == "/voice");
     let portable = std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
+    let bar_voice_policy = frontend.is_some()
+        && portable
+        && created.provider.as_deref() == Some("chatgpt:gpt-6.1-terra");
     let drive = a.mode == Mode::Drive && portable;
     let budget = Duration::from_secs(a.seconds);
     if voice {
@@ -357,7 +360,8 @@ pub fn run_with_frontend(
         }
         notify(&mut frontend, FrontendEvent::Working);
         c.routine = None;
-        c.direct_voice = voice && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
+        // The verified Terra brain uses this request path for its voice confirmation rules.
+        c.direct_voice = (voice && portable) || bar_voice_policy;
         c.send_text(&request)?;
         let spoken = voice;
         voice = talk;
