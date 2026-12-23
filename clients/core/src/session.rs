@@ -461,6 +461,12 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_NACK, &nack)
     }
 
+    pub(crate) fn enable_conversation_context(&mut self) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({
+            "text": "Use recent tasks in this session to resolve my follow-ups. Ask one brief clarification when a reference is ambiguous."
+        }))
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         if self.direct_voice {
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": true}));
