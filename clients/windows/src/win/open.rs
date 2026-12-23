@@ -43,6 +43,10 @@ fn destination(name: &str) -> Result<(&'static str, String), String> {
         return Err("expected an app or known folder".into());
     }
     let app = match name.to_ascii_lowercase().as_str() {
+        "calc" | "calc.exe" | "calculator" | "calculator.exe" | "calculatorapp" | "calculatorapp.exe" => {
+            return Ok(("app", std::env::var("SystemRoot").map_err(|_| "No Windows folder")?
+                + r"\System32\calc.exe"));
+        }
         "chrome" => "Google Chrome",
         "edge" | "msedge" => "Microsoft Edge",
         "notepad" | "notepad.exe" => {
@@ -82,22 +86,33 @@ fn destination(name: &str) -> Result<(&'static str, String), String> {
 }
 
 pub fn launch(name: &str) -> Result<&'static str, String> {
+    let calculator = matches!(name.to_ascii_lowercase().trim_end_matches(".exe"),
+        "calc" | "calculator" | "calculatorapp");
+    let name = if calculator { "CalculatorApp" } else { name };
     if !name.contains([':', '/', '\\']) {
-        for w in probe::raw_windows().into_iter().filter(|w| w.visible) {
-            let (pid, _) = winlist::owner(&w);
-            if probe::image_path(pid).is_some_and(|path| winlist::exe_matches(&path, name)) {
-                let hwnd = probe::hwnd(w.hwnd);
-                // SAFETY: Windows checks the enumerated window handle.
-                unsafe {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    if SetForegroundWindow(hwnd).as_bool() {
-                        return Ok("app");
-                    }
-                }
-                return Err("Windows refused focus".into());
+        let mut windows = probe::raw_windows().into_iter().filter(|w| {
+            // Calculator creates visible XAML popups for individual controls.
+            w.visible && (!calculator || (!w.cloaked && !w.tool && w.class != "Xaml_WindowedPopupClass"))
+                && probe::image_path(winlist::owner(w).0).is_some_and(|p| winlist::exe_matches(&p, name))
+        });
+        if let Some(w) = windows.next() {
+            if calculator && windows.next().is_some() {
+                return Err("Multiple Calculator windows. Specify a single target.".into());
             }
+            let hwnd = probe::hwnd(w.hwnd);
+            // SAFETY: Windows validates the enumerated handle. Never launch a second
+            // Calculator when Windows denied the foreground switch.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                if SetForegroundWindow(hwnd).as_bool() {
+                    // The other thread activates asynchronously. Drive waits for the
+                    // foreground report from a fresh frame before continuing.
+                    return Ok("app");
+                }
+            }
+            return Err("Windows refused focus".into());
         }
     }
     let (kind, target) = destination(name)?;
@@ -143,6 +158,14 @@ fn restrict_destinations() {
         assert!(destination(name).is_err());
     }
     assert_eq!(destination("https://example.com").unwrap().0, "url");
+}
+
+#[test]
+fn calculator_aliases_resolve_to_windows() {
+    for name in ["Calculator", "calc", "calc.exe", "CalculatorApp.exe"] {
+        assert!(destination(name).unwrap().1.ends_with(r"\System32\calc.exe"));
+    }
+    assert!(destination("calc.exe /x").is_err());
 }
 
 #[test]

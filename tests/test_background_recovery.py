@@ -476,3 +476,14 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
     opened = [r for r in results if r.command.verb == "open"]
     assert len(opened) == 1 and opened[0].error is None
     assert opened[0].opened_app == ("Other" if mode == "drive" else None)
+
+
+def test_windows_drive_instructions_are_scoped():
+    from freefall.brain.prompt import system_prompt
+    marker = 'open "Calculator"'
+    for platform in ("macos", "windows", "linux"):
+        for guide in (True, False):
+            for desktop in (True, False):
+                prompt = system_prompt(platform=platform, guide=guide, app_client=True, windows_desktop=desktop)
+                assert (marker in prompt) == (desktop and not guide and platform == "windows")
+    assert marker not in system_prompt(platform="windows")
