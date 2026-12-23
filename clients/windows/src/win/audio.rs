@@ -265,7 +265,7 @@ impl BarVoice {
             return None;
         }
         let mut child = Command::new(crate::brain::bundled_python(&exe)?)
-            .args(["-I", "-B", "-u", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
+            .args(["-I", "-B", "-u", "-X", "utf8", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
             .arg(runtime).arg(model)
             .creation_flags(0x08000000)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())

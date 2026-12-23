@@ -214,7 +214,11 @@ pub enum FrontendEvent {
     VoiceActivity(bool),
     Scope(String),
     Reply(String),
-    Speak(String),
+    Speak {
+        words: String,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     FollowUp(std::sync::mpsc::Sender<String>),
     Notice(String),
 }
@@ -414,7 +418,7 @@ pub fn run_with_frontend(
             return Ok(());
         }
         if spoken && (talk || frontend.is_some()) {
-            speak(&c, &mut frontend, if answer.is_empty() { "Task finished." } else { &answer })?;
+            speak(&mut c, &mut frontend, if answer.is_empty() { "Task finished." } else { &answer })?;
         }
         if talk {
             let Some(words) = voice_turn(&mut c, &mut frontend, &mut talk, &mut voice, drive, budget, &mut output)? else { return Ok(()) };
@@ -463,7 +467,7 @@ pub fn run_with_frontend(
                     "/speak" => {
                         if answer.is_empty() {
                             report(&mut frontend, &mut output, "No spoken answer".into());
-                        } else if let Err(e) = speak(&c, &mut frontend, &answer) {
+                        } else if let Err(e) = speak(&mut c, &mut frontend, &answer) {
                             output(e);
                         }
                     }
@@ -514,12 +518,32 @@ fn report(frontend: &mut Frontend<'_>, output: &mut impl FnMut(String), message:
     output(message);
 }
 
-fn speak<T: Transport>(c: &Client<T>, frontend: &mut Frontend<'_>, answer: &str) -> Result<(), String> {
-    if let Some(events) = frontend {
-        events(FrontendEvent::Speak(answer.to_owned()));
-        Ok(())
-    } else {
-        c.speak(answer)
+fn speak<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, answer: &str) -> Result<(), String> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+
+    if frontend.is_none() {
+        return c.speak(answer);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (done, finished) = mpsc::channel();
+    notify(frontend, FrontendEvent::Speak { words: answer.into(), done, cancel: cancel.clone() });
+    loop {
+        if let Err(error) = c.finish_prompt() {
+            cancel.store(true, Ordering::Release);
+            return Err(error);
+        }
+        match finished.recv_timeout(Duration::from_millis(25)) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => {
+                notify(frontend, FrontendEvent::Notice(error));
+                return Ok(());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                notify(frontend, FrontendEvent::Notice("Speech worker stopped".into()));
+                return Ok(());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
@@ -548,7 +572,7 @@ fn drive_talk<T: Transport>(
                 c.stop_voice();
                 return Ok(());
             }
-            pause.activity(c.voice_pending(), frontend);
+            if ready { pause.activity(c.voice_pending(), frontend); }
             match c.poll_voice()? {
                 Some(VoiceEvent::Ready) => {
                     ready = true;
@@ -634,7 +658,7 @@ fn drive_talk<T: Transport>(
             c.release_input();
             outcome?;
             output(format!("Drive finished in {} ms", start.elapsed().as_millis()));
-            if !failed_action && !sentences.is_empty() {
+            if !sentences.is_empty() && (frontend.is_none() || !failed_action) {
                 // Untagged Say events can claim success. Keep them behind the task result.
                 c.stop_voice();
                 if frontend.is_some() {
