@@ -198,7 +198,26 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_frontend(client_name, a, backends, hooks, None, output)
+}
+
+pub enum FrontendEvent {
+    Listening,
+    Transcript(String),
+    Working,
+    Reply(String),
+    Speak(String),
+}
+
+pub fn run_with_frontend(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    mut frontend: Option<&mut dyn FnMut(FrontendEvent)>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -273,12 +292,43 @@ pub fn run_with_output(
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
-        if a.mode == Mode::Drive {
+        if a.mode == Mode::Drive || frontend.is_some() {
             c.finish_prompt()?;
         }
     }
-    let interactive = cfg!(windows) && !a.fake && verified && std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1");
+    let interactive = frontend.is_none()
+        && cfg!(windows) && !a.fake && verified && std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1");
     let mut request = text.clone();
+    if frontend.is_some() && !verified {
+        return Err("The voice bar requires the verified bundled brain".into());
+    }
+    let bar_voice = frontend.is_some() && request == "/voice";
+    if let Some(events) = frontend.as_deref_mut() {
+        if bar_voice {
+            events(FrontendEvent::Listening);
+            c.finish_prompt()?;
+            c.start_voice()?;
+            let start = Instant::now();
+            request = loop {
+                c.poll_user()?;
+                if c.stopped() {
+                    return Ok(());
+                }
+                match c.poll_voice()? {
+                    Some(crate::backend::VoiceEvent::Transcript(words, _)) if !words.trim().is_empty() => break words,
+                    _ if start.elapsed() >= Duration::from_secs(20) => return Err("No clear speech heard".into()),
+                    _ => std::thread::sleep(Duration::from_millis(25)),
+                }
+            };
+            c.stop_voice();
+            events(FrontendEvent::Transcript(request.clone()));
+        }
+        events(FrontendEvent::Working);
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+    }
     let talk = interactive && text == "/talk";
     if talk && a.mode == Mode::Drive && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
         return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output);
@@ -342,9 +392,12 @@ pub fn run_with_output(
         }
         let answer = c.said.join(" ");
         for s in c.said.drain(..) {
+            if let Some(events) = frontend.as_deref_mut() {
+                events(FrontendEvent::Reply(s.clone()));
+            }
             output(format!("say: {s}"));
         }
-        if c.stopped() {
+        if c.stopped() && frontend.is_none() {
             output("stopped: Esc pressed twice".into());
         }
         if !released.is_empty() {
@@ -363,6 +416,12 @@ pub fn run_with_output(
             c.speak(&answer)?;
         }
         outcome?;
+        if bar_voice && !c.stopped() && !answer.is_empty()
+            && let Some(events) = frontend.as_deref_mut()
+        {
+            events(FrontendEvent::Speak(answer));
+            return Ok(());
+        }
         if !interactive || c.stopped() {
             return Ok(());
         }

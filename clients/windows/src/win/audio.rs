@@ -239,6 +239,13 @@ fn listen(script: &str) -> std::io::Result<String> {
 }
 
 pub fn speak(text: &str) -> Result<(), String> {
+    speak_until(text, || false)
+}
+
+pub(super) fn speak_until(text: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        return Ok(());
+    }
     let esc = monitor::escapes();
     let start = Instant::now();
     // SAFETY: the client initialized COM. SAPI owns the event and copies the plain text.
@@ -251,7 +258,7 @@ pub fn speak(text: &str) -> Result<(), String> {
         loop {
             match WaitForSingleObject(done, 50) {
                 WAIT_OBJECT_0 => return Ok(()),
-                WAIT_TIMEOUT if !interrupted(esc) && start.elapsed() < Duration::from_secs(120) => {}
+                WAIT_TIMEOUT if !cancelled() && !interrupted(esc) && start.elapsed() < Duration::from_secs(120) => {}
                 _ => {
                     let _ = voice.Speak(PCWSTR::null(), SPF_PURGEBEFORESPEAK.0 as u32, None);
                     return Err("Playback stopped".into());
