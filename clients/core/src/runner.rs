@@ -761,6 +761,7 @@ fn wait_for_task<T: Transport>(
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     let mut active_task = None;
+    let mut failure = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -788,7 +789,7 @@ fn wait_for_task<T: Transport>(
                 if expected_title.is_none() || active_task.as_ref() == Some(&t.task_id) {
                     match t.state.as_str() {
                         "done" => return Ok(()),
-                        "stopped" => return Err("task stopped".into()),
+                        "stopped" => return Err(failure.unwrap_or_else(|| "task stopped".into())),
                         _ => {}
                     }
                 }
@@ -797,6 +798,10 @@ fn wait_for_task<T: Transport>(
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
             Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            // A task error precedes the final state. A recovered error must not end the turn.
+            Some(BrainEvent::Error(e)) if (expected_title.is_none() || active_task.is_some()) && !e.message.trim().is_empty() => {
+                failure = Some(e.message);
+            }
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
@@ -1149,6 +1154,32 @@ mod tests {
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
             let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {});
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
+        }
+    }
+
+    #[test]
+    fn stopped_request_keeps_the_brain_reason_for_the_active_turn() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        for expected in [Some("Open Google Chrome"), None] {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let reason = "Open Google Chrome did not run: Windows refused focus";
+            let events = [
+                (ev::SESSION_CREATED, json!({"session":"s_1", "brain":"test"})),
+                (ev::TASK_UPDATED, json!({"task_id":1,"state":"active","title":"Open Google Chrome"})),
+                (ev::ERROR, json!({"code":"instant","message":reason})),
+                (ev::TASK_UPDATED, json!({"task_id":1,"state":"stopped","title":"Open Google Chrome"})),
+            ];
+            for (i, (kind, data)) in events.iter().enumerate() {
+                brain.send_text(encode(kind, Some("s_1"), 0.0, i as u64 + 1, data)).unwrap();
+            }
+            c.start(Duration::from_secs(1)).unwrap();
+            let started = Instant::now();
+            let result = wait_for_task(&mut c, expected, Duration::from_secs(2), || started.elapsed(), &mut |_| {});
+            assert_eq!(result, Err(reason.into()));
         }
     }
 
