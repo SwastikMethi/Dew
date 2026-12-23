@@ -102,13 +102,13 @@ def mic_chunks():
             device=index, samplerate=16000, channels=1, dtype="int16", blocksize=480, extra_settings=settings
         ))
         manager = _echo_control(stack, mic, output)
-        if not manager:
-            meter = stack.enter_context(_acquire(
-                _method(3, "Activate", Ptr, c.c_uint, Ptr, Ptr), speaker,
-                UUID("c02216f6-8c67-4b5b-9d00-d008e73e0064").bytes_le, 1, None,
-            ))
-            peak = c.c_float()
-            level = _method(3, "GetPeakValue", Ptr)
+        # Even with echo cancellation, a voice approval needs a quiet output device.
+        meter = stack.enter_context(_acquire(
+            _method(3, "Activate", Ptr, c.c_uint, Ptr, Ptr), speaker,
+            UUID("c02216f6-8c67-4b5b-9d00-d008e73e0064").bytes_le, 1, None,
+        ))
+        peak = c.c_float()
+        level = _method(3, "GetPeakValue", Ptr)
         check_at = blocked_until = 0
         while True:
             try:
@@ -123,8 +123,9 @@ def mic_chunks():
                     if _id(out) != output or _id(inp) != source or (manager and not _enabled(manager)):
                         raise DeviceChanged
                 check_at = now + 0.2
-            if not manager:
-                level(meter, byref(peak))
-                if peak.value > 0 or mic.read_available >= 960:
-                    blocked_until = now + 0.35
-            yield None if overrun or now < blocked_until else bytes(data), 16000, bool(manager)
+            level(meter, byref(peak))
+            # Realtek reports 2**-32 even in silence. Ignore sub-16-bit noise.
+            if peak.value >= 1 / 32768 or mic.read_available >= 960:
+                blocked_until = now + 0.35
+            blocked = now < blocked_until
+            yield None if overrun or (not manager and blocked) else bytes(data), 16000, bool(manager), blocked

@@ -73,6 +73,22 @@ fn spoken_close_posts_one_chord_only_if_the_foreground_stays_the_same() {
 }
 
 #[test]
+fn refused_and_replayed_approvals_cannot_post() {
+    let (transport, _brain) = crate::transport::mem_pair();
+    let (backends, _) = crate::fakes::backends(None);
+    let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+    let request = ConfirmRequest { confirm_id: "unique".into(), cmd_id: Some("c1".into()),
+        summary: "Voice: Close this window".into(), countdown_s: 60.0 };
+    c.answer_voice(&request, None).unwrap();
+    let cmd: WireCommand = serde_json::from_value(json!({"cmd_id":"c1","line":"press alt+f4"})).unwrap();
+    for _ in 0..2 {
+        assert!(c.run(&cmd).unwrap_err().starts_with("Approval missing"));
+    }
+    assert!(!c.fresh_voice(0));
+    assert!(!c.fresh_voice(u64::MAX));
+}
+
+#[test]
 fn speech_blocks_late_commands_and_drains_the_queue() {
     use crate::backend::Input;
     use crate::transport::mem_pair;
@@ -242,7 +258,12 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    approval: Option<(String, ApprovalTarget)>,
+    approval_commands: std::collections::HashSet<String>,
+    pub(crate) correction: Option<String>,
     pub(crate) bar: bool,
+    pub(crate) mic_active: bool,
+    pub(crate) echo_protected: bool,
     pub(crate) direct_voice: bool,
     pub(crate) resume_voice: bool,
     stopped: bool,
@@ -260,7 +281,44 @@ pub struct Client<T: Transport> {
     refusals: Vec<InputRefusal>,
 }
 
+#[derive(PartialEq)]
+pub(crate) struct ApprovalTarget {
+    window: usize,
+    pub title: String,
+    process: TargetBinding,
+    controls: Vec<AxElement>,
+    pub selection: Vec<(usize, bool, String)>,
+}
+
 impl<T: Transport> Client<T> {
+    pub(crate) fn approval_target(&mut self) -> Option<ApprovalTarget> {
+        if !self.b.input.held().is_empty() { return None; }
+        let window = self.b.input.focused_window()?;
+        let title = self.b.input.window_title()?;
+        let (_, mapping, focus) = self.frames.back()?;
+        if *focus != Some(window) { return None; }
+        let target = self.element_target()?;
+        let nodes = self.b.ax.tree(target, mapping.region, mapping.frame).ok()?;
+        let (controls, _) = privacy::element_table(&nodes, target, mapping.frame);
+        let selection = self.b.ax.approval_selection();
+        (self.b.input.focused_window() == Some(window) && self.element_target() == Some(target))
+            .then_some(ApprovalTarget {window, title, process: target, controls, selection})
+    }
+
+    pub(crate) fn answer_voice(&mut self, request: &crate::protocol::ConfirmRequest,
+                               target: Option<ApprovalTarget>) -> Result<(), String> {
+        self.approval = request.cmd_id.clone()
+            .filter(|id| !id.is_empty() && self.approval_commands.insert(id.clone()))
+            .zip(target);
+        self.send(ev::CONFIRM_REPLY, &ConfirmReply {
+            confirm_id: request.confirm_id.clone(), approved: self.approval.is_some(),
+        })
+    }
+
+    pub(crate) fn fresh_voice(&self, generation: u64) -> bool {
+        generation != 0 && generation != u64::MAX && self.b.input.voice_onset() == generation
+    }
+
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
         Client {
@@ -281,6 +339,11 @@ impl<T: Transport> Client<T> {
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            approval: None,
+            approval_commands: Default::default(),
+            correction: None,
+            mic_active: false,
+            echo_protected: false,
             bar: false,
             direct_voice: false,
             resume_voice: false,
@@ -436,11 +499,15 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn start_voice(&mut self) -> Result<(), String> {
-        self.b.input.start_voice()
+        self.b.input.start_voice()?;
+        self.echo_protected = false;
+        self.mic_active = true;
+        Ok(())
     }
 
     pub(crate) fn stop_voice(&mut self) {
         self.resume_voice = false;
+        self.mic_active = false;
         self.b.input.stop_voice();
     }
 
@@ -448,8 +515,12 @@ impl<T: Transport> Client<T> {
         self.b.input.voice_onset() != 0
     }
 
-    pub(crate) fn poll_voice(&self) -> Result<Option<crate::backend::VoiceEvent>, String> {
-        self.b.input.poll_voice()
+    pub(crate) fn poll_voice(&mut self) -> Result<Option<crate::backend::VoiceEvent>, String> {
+        let event = self.b.input.poll_voice()?;
+        if let Some(crate::backend::VoiceEvent::Ready { echo_cancelled }) = &event {
+            self.echo_protected = *echo_cancelled;
+        }
+        Ok(event)
     }
 
     pub(crate) fn accept_voice(&mut self, generation: u64) {
@@ -483,6 +554,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn send_request(&mut self, text: &str, voice: bool) -> Result<(), String> {
+        self.approval = None;
         if self.bar {
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": self.direct_voice,
                 "source": if voice { "voice" } else { "typed" }}));
@@ -689,6 +761,7 @@ impl<T: Transport> Client<T> {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
+                    self.approval = None;
                     self.wake = None;
                     self.release_input();
                 }
@@ -701,7 +774,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = if self.stopped || self.direct_voice {
+                if self.bar && self.direct_voice && !self.stopped && self.cfg.mode == Mode::Drive
+                    && self.cfg.owner_token.is_some() && r.summary.starts_with("Voice: ") {
+                    // The runner owns playback and the mic. Never pump recursively here.
+                    return Ok(());
+                }
+                let approved = if self.stopped || self.direct_voice || self.bar {
                     false
                 } else if self.cfg.owner_token.is_some()
                     && self.cfg.platform.as_deref() == Some("windows")
@@ -823,6 +901,17 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if self.approval_commands.contains(&c.cmd_id) {
+            let Some((id, target)) = self.approval.take() else {
+                return Err("Approval missing or already consumed".into());
+            };
+            if id != c.cmd_id || self.approval_target().as_ref() != Some(&target)
+                || self.approval_interrupted()? || self.voice_pending() {
+                return Err("Approval expired: target changed".into());
+            }
+        } else {
+            self.approval = None;
+        }
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
@@ -958,6 +1047,19 @@ impl<T: Transport> Client<T> {
     }
 
     // Prompt input belongs to the UI. Preserve Esc twice and hook failure.
+    pub(crate) fn approval_interrupted(&mut self) -> Result<bool, String> {
+        use safety::UserEventKind::*;
+        if let Some(monitor) = &mut self.monitor {
+            for e in monitor() {
+                if matches!(e.kind, Stop | KeyDown { .. } | MouseDown | Scroll) {
+                    self.on_user_event(e)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(self.stopped)
+    }
+
     pub fn finish_prompt(&mut self) -> Result<(), String> {
         if let Some(monitor) = &mut self.monitor {
             for e in monitor() {

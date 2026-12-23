@@ -25,7 +25,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
     UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    UIA_WindowIsModalPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_HasKeyboardFocusPropertyId,
 };
 use windows::core::BSTR;
 
@@ -91,6 +91,9 @@ impl WinAx {
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
+            }
+            for id in [UIA_SelectionItemIsSelectedPropertyId, UIA_HasKeyboardFocusPropertyId] {
+                cache.AddProperty(id).map_err(err("cache selection"))?;
             }
             for id in property::DIALOG {
                 // An older system refuses IsDialog: the others still tell a dialog.
@@ -209,6 +212,16 @@ impl Accessibility for WinAx {
         target: TargetBinding,
     ) -> Result<Option<String>, String> {
         super::overlay::show(line, mapping, target, &self.last)
+    }
+
+    fn approval_selection(&self) -> Vec<(usize, bool, String)> {
+        // SAFETY: only cached properties of the last bound tree. Never read field values.
+        self.store.iter().enumerate().filter_map(|(index, e)| unsafe {
+            let selected = cached_bool(e, UIA_SelectionItemIsSelectedPropertyId.0);
+            let focused = cached_bool(e, UIA_HasKeyboardFocusPropertyId.0);
+            if (!selected && !focused) || e.CachedIsPassword().ok()?.as_bool() { return None; }
+            Some((index, selected, e.CachedName().ok()?.to_string()))
+        }).collect()
     }
 
     fn foreground(&self) -> Option<(TargetBinding, isize)> {

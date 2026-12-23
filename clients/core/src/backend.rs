@@ -55,6 +55,9 @@ pub trait Accessibility {
         None
     }
 
+    /// Selected and focused controls in the last tree, for local approval checks.
+    fn approval_selection(&self) -> Vec<(usize, bool, String)> { Vec::new() }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
@@ -67,7 +70,7 @@ pub trait Accessibility {
 pub enum VoiceEvent {
     Ready { echo_cancelled: bool },
     Reconnect,
-    Transcript(String, u64),
+    Transcript(String, u64, bool),
     Idle,
 }
 
@@ -87,6 +90,8 @@ pub trait Input {
     }
 
     fn accept_voice(&mut self, _generation: u64) {}
+
+    fn window_title(&self) -> Option<String> { None }
 
     fn focused_window(&self) -> Option<usize> {
         None

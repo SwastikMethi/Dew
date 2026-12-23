@@ -423,6 +423,12 @@ pub fn run_with_frontend(
         if frontend.is_none() && talk && outcome.is_err() && !c.stopped() && !answer.is_empty() {
             c.speak(&answer)?;
         }
+        if let Some(next) = c.correction.take() {
+            if c.stopped() || !c.capture_once()? { return Ok(()); }
+            request = next;
+            voice = true;
+            continue;
+        }
         outcome?;
         if !interactive || c.stopped() {
             return Ok(());
@@ -627,6 +633,7 @@ fn drive_talk<T: Transport>(
         if ready { listening(frontend, pause); } else { notify(frontend, FrontendEvent::Preparing); }
         let wait = Instant::now();
         let (words, generation) = loop {
+            if let Some(next) = c.correction.take() { break (next, 0); }
             c.poll_user()?;
             if c.stopped() {
                 return Ok(());
@@ -649,10 +656,10 @@ fn drive_talk<T: Transport>(
                     ready = true;
                     listening(frontend, pause);
                 }
-                Some(VoiceEvent::Transcript(words, generation)) if !words.trim().is_empty() => {
+                Some(VoiceEvent::Transcript(words, generation, _)) if !words.trim().is_empty() => {
                     break (words, generation);
                 }
-                Some(VoiceEvent::Transcript(_, generation)) => {
+                Some(VoiceEvent::Transcript(_, generation, _)) => {
                     c.accept_voice(generation);
                     report(frontend, output, "Speech unclear. Please repeat.".into());
                 }
@@ -670,13 +677,13 @@ fn drive_talk<T: Transport>(
         if !consent::drive_allowed() {
             return Err("Drive permission revoked".into());
         }
-        c.accept_voice(generation);
+        if generation != 0 { c.accept_voice(generation); }
         if c.voice_pending() {
             continue;
         }
         notify(frontend, FrontendEvent::Transcript(words.clone()));
         notify(frontend, FrontendEvent::Working);
-        if close_window_request(&words) {
+        if !c.bar && close_window_request(&words) {
             c.trace("shortcut", &words);
             match c.close_current_window() {
                 Ok(()) => report(frontend, output, "Sent Alt+F4 to the current window.".into()),
@@ -714,6 +721,7 @@ fn drive_talk<T: Transport>(
             interrupted_request = Some(words);
         } else {
             c.release_input();
+            if c.correction.is_some() { continue; }
             outcome?;
             output(format!("Drive finished in {} ms", start.elapsed().as_millis()));
             if !sentences.is_empty() && (frontend.is_none() || !failed_action) {
@@ -733,6 +741,137 @@ fn drive_talk<T: Transport>(
             }
         }
     }
+}
+
+fn approval_reply(words: &str) -> Option<bool> {
+    let reply = spoken_command(words).replace(',', "");
+    match reply.as_str() {
+        "yes" | "yes please" | "sure" | "go ahead" | "yes go ahead" | "do it" | "please do" |
+        "yes do it" | "okay" | "ok" | "absolutely" | "yeah" => Some(true),
+        "" | "what" | "sorry" | "repeat" | "say that again" => None,
+        _ => Some(false),
+    }
+}
+
+#[test]
+fn only_whole_spoken_approvals_count() {
+    for yes in ["Sure.", "Yes, please", "Go ahead!", "Do it"] {
+        assert_eq!(approval_reply(yes), Some(true));
+    }
+    for no in ["Yes, but wait", "don't do it", "not sure", "instead open Chrome", "no"] {
+        assert_eq!(approval_reply(no), Some(false));
+    }
+    assert_eq!(approval_reply(""), None);
+}
+
+fn ask_voice<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>,
+                           request: &crate::protocol::ConfirmRequest) -> Result<bool, String> {
+    let started = Instant::now();
+    let limit = Duration::from_secs_f64(request.countdown_s.clamp(0., 60.));
+    let active = c.mic_active;
+    let result = (|| -> Result<_, String> {
+        let Some(target) = c.approval_target() else {
+            return Err("Cannot verify the active target. Select it and retry.".into());
+        };
+        let action = request.summary.trim_start_matches("Voice: ");
+        if active && !c.echo_protected {
+            return Err("Confirmation needs microphone echo control.".into());
+        }
+        let selection = target.selection.iter().filter(|(_, selected, name)| *selected && !name.is_empty())
+            .map(|(_, _, name)| name.as_str()).collect::<Vec<_>>();
+        let detail = if action.starts_with("Delete the selection") {
+            if selection.is_empty() && !action.contains("target is") {
+                return Err("Cannot verify the selected item. Select it and try again.".into());
+            }
+            format!(" {}", selection.join(", ").chars().take(100).collect::<String>())
+        } else { String::new() };
+        let prompt = format!("{action}{detail} in {}?", target.title.chars().take(90).collect::<String>());
+        for attempt in 0..2 {
+            if c.voice_pending() || c.stopped() { return Ok(None); }
+            let question = if attempt == 0 { prompt.as_str() } else { "Please repeat. Should I proceed?" };
+            notify(frontend, FrontendEvent::Notice(question.to_owned()));
+            let audio = enqueue(frontend, question);
+            loop {
+                if c.approval_interrupted()? { return Ok(None); }
+                if started.elapsed() >= limit || c.stopped() || c.voice_pending()
+                    || audio.cancel.load(std::sync::atomic::Ordering::Acquire) { return Ok(None); }
+                match audio.finished.recv_timeout(Duration::from_millis(30)) {
+                    Ok(Ok(())) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => return Err("Could not speak confirmation.".into()),
+                }
+            }
+            c.trace("playback", "confirmation completed");
+            if !c.mic_active {
+                notify(frontend, FrontendEvent::Preparing);
+                c.start_voice()?;
+            }
+            let mut ready = active || attempt > 0;
+            if ready { notify(frontend, FrontendEvent::Progress("Reply by mic".into())); }
+            loop {
+                if c.approval_interrupted()? { return Ok(None); }
+                if c.stopped() || started.elapsed() >= limit { return Ok(None); }
+                match c.poll_voice()? {
+                    Some(VoiceEvent::Ready { echo_cancelled: true }) => {
+                        ready = true;
+                        notify(frontend, FrontendEvent::Progress("Reply by mic".into()));
+                    }
+                    Some(VoiceEvent::Ready { .. } | VoiceEvent::Reconnect) =>
+                        return Err("Confirmation cancelled. Check microphone and echo control.".into()),
+                    Some(VoiceEvent::Transcript(words, generation, quiet)) => {
+                        if !ready || !c.fresh_voice(generation) { return Ok(None); }
+                        c.accept_voice(generation);
+                        if !quiet {
+                            c.trace("notice", "Playback overlapped confirmation");
+                            break;
+                        }
+                        c.trace("answer", &words);
+                        match approval_reply(&words) {
+                            None => break,
+                            Some(false) => {
+                                let next = spoken_command(&words);
+                                if ["open ", "search ", "switch to ", "show me ", "find "]
+                                    .iter().any(|prefix| next.starts_with(prefix)) {
+                                    c.correction = Some(words);
+                                }
+                                return Ok(None);
+                            }
+                            Some(true) => {
+                                // VAD can split "yes ... but wait" after a short pause.
+                                // A second onset voids the first answer before anything posts.
+                                let quiet = Instant::now();
+                                while quiet.elapsed() < Duration::from_millis(1200) {
+                                    if c.approval_interrupted()? || started.elapsed() >= limit || c.voice_pending()
+                                        || !matches!(c.poll_voice()?, None | Some(VoiceEvent::Idle)) {
+                                        return Ok(None);
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                if c.approval_target().as_ref() != Some(&target) || c.voice_pending() {
+                                    return Err("Target changed. Approval cancelled.".into());
+                                }
+                                return Ok(Some(target));
+                            }
+                        }
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        }
+        Ok(None)
+    })();
+    if !active && c.mic_active { c.stop_voice(); }
+    let notice = match &result {
+        Ok(Some(_)) => "Approved once.",
+        Ok(None) => "Cancelled. No action taken.",
+        Err(error) => error,
+    };
+    c.trace("notice", notice);
+    notify(frontend, FrontendEvent::Notice(notice.to_owned()));
+    let approval = result.unwrap_or(None);
+    let approved = approval.is_some();
+    c.answer_voice(request, approval)?;
+    Ok(approved)
 }
 
 fn spoken_command(words: &str) -> String {
@@ -875,11 +1014,11 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
                     c.resume_voice = talk && echo_cancelled && interrupt_enabled(frontend);
                     listening(frontend, pause);
                 }
-                Some(VoiceEvent::Transcript(words, generation)) if words.trim().is_empty() => {
+                Some(VoiceEvent::Transcript(words, generation, _)) if words.trim().is_empty() => {
                     c.accept_voice(generation);
                     notify(frontend, FrontendEvent::Notice("Speech unclear. Please repeat.".into()));
                 }
-                Some(VoiceEvent::Transcript(words, generation)) => {
+                Some(VoiceEvent::Transcript(words, generation, _)) => {
                     c.accept_voice(generation);
                     if !c.voice_pending() || stop_voice(&words) { break checked_words(&words)?; }
                 }
@@ -967,6 +1106,7 @@ fn wait_for_task<T: Transport>(
     let mut last_frame = Duration::ZERO;
     let mut playing: Option<Playback> = None;
     let mut active_task = None;
+    let mut cancelled = false;
     let mut failure = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
@@ -982,6 +1122,11 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
+            Some(BrainEvent::ConfirmRequest(ref request)) if c.bar && c.direct_voice
+                && c.cfg.mode == Mode::Drive && c.cfg.owner_token.is_some()
+                && request.summary.starts_with("Voice: ") => {
+                cancelled = !ask_voice(c, frontend, request)?;
+            }
             Some(BrainEvent::Label(l)) => {
                 let clean: String = l.label.chars().filter(|c| !c.is_control()).take(40).collect();
                 if !clean.is_empty() {
@@ -1024,6 +1169,11 @@ fn wait_for_task<T: Transport>(
                                 notify(frontend, FrontendEvent::TaskFinished(id));
                             }
                             if let Some(audio) = playing { finish_audio(c, frontend, audio)?; }
+                            return Ok(());
+                        }
+                        "stopped" if cancelled => {
+                            c.said.clear();
+                            c.said.push("Cancelled.".into());
                             return Ok(());
                         }
                         "stopped" => return Err(failure.unwrap_or_else(|| "task stopped".into())),

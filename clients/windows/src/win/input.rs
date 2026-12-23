@@ -307,6 +307,10 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn window_title(&self) -> Option<String> {
+        self.focused_window().map(|hwnd| probe::title(hwnd as isize)).filter(|s| !s.is_empty())
+    }
+
     fn focused_window(&self) -> Option<usize> {
         // SAFETY: this only reads the foreground window handle.
         let hwnd = unsafe { GetForegroundWindow() }.0 as usize;
