@@ -1,6 +1,5 @@
 //! Optional native window. The task thread owns all capture, input and brain state.
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -763,16 +762,34 @@ impl Bar {
             let reply = tx.clone();
             let prompt = tx.clone();
             let task_stop = cancelled.clone();
+            let (speech, playback) = std::sync::mpsc::sync_channel::<(String, Sender<Result<(), String>>)>(1);
             let speech_stop = cancelled.clone();
-            let speech_error = Rc::new(Cell::new(None));
-            let playback_error = speech_error.clone();
+            let speech_ui = tx.clone();
+            let audio = std::thread::spawn(move || {
+                let init = super::init();
+                while let Ok((words, done)) = playback.recv() {
+                    let _ = speech_ui.send(Update::Speaking);
+                    let result = init.clone().and_then(|()| {
+                        super::audio::speak_until(&words, || speech_stop.load(Ordering::Acquire))
+                    });
+                    let _ = done.send(result);
+                }
+                if init.is_ok() {
+                    // SAFETY: this worker owns the matching COM initialization.
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                }
+            });
             let frontend = crate::WindowFrontend {
                 stop: task_stop,
                 events: Box::new(move |e| {
                     if let FrontendEvent::Speak(words) = e {
-                        let _ = reply.send(Update::Speaking);
-                        if let Err(reason) = super::audio::speak_until(&words, || speech_stop.load(Ordering::Acquire)) {
-                            playback_error.set(Some(reason));
+                        let (done, wait) = channel();
+                        let result = speech.send((words, done))
+                            .map_err(|_| "Speech worker is unavailable".to_string())
+                            .and_then(|()| wait.recv().map_err(|_| "Speech worker stopped".to_string()))
+                            .and_then(|outcome| outcome);
+                        if let Err(reason) = result {
+                            let _ = reply.send(Update::Event(FrontendEvent::Notice(reason)));
                         }
                     } else {
                         let _ = reply.send(Update::Event(e));
@@ -792,8 +809,8 @@ impl Bar {
                     None
                 }),
             };
-            let result = crate::run_real_frontend(&args, Some(frontend), |_| {})
-                .and_then(|()| speech_error.take().map_or(Ok(()), Err));
+            let result = crate::run_real_frontend(&args, Some(frontend), |_| {});
+            let _ = audio.join();
             let _ = tx.send(Update::Finished(result));
         });
         self.job = Some((stop, rx, worker));
