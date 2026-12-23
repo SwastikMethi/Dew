@@ -117,7 +117,7 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, WHITE);
             let mut title: Vec<u16> = label.encode_utf16().collect();
-            DrawTextW(dc, &mut title, &mut rect, DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(dc, &mut title, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &title, &mut extent);
             let phase = BAR.with(|state| {
@@ -127,7 +127,7 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
                     .and_then(|s| s.as_ref().map(|b| b.phase))
                     .unwrap_or_default()
             });
-            let animate = matches!(label.as_str(), "Listening" | "Speaking" | "Working") && motion_enabled();
+            let animate = matches!(label.as_str(), "Hearing you" | "Speaking" | "Working") && motion_enabled();
             let px = |n| n * size / 19;
             for (index, level) in [5, 11, 14, 8, 4].into_iter().enumerate() {
                 let x = extent.cx + px(9 + index as i32 * 5);
@@ -175,6 +175,9 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
             SEND if label == "Send" => Icon::Send,
             _ => {
                 let mut title: Vec<u16> = label.encode_utf16().collect();
+                if id == MODE {
+                    title.extend("  \u{2304}".encode_utf16());
+                }
                 let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
                 let old = SelectObject(dc, HGDIOBJ(font.0 as _));
                 SetTextColor(dc, if primary { BLACK } else { MUTED });
@@ -319,6 +322,8 @@ struct Bar {
     left: bool,
     transition: Option<(std::time::Instant, bool)>,
     follow: Option<Sender<String>>,
+    pause: Option<Sender<()>>,
+    edit_after_pause: bool,
     small: HFONT,
     field: HBRUSH,
     phase: i32,
@@ -422,6 +427,8 @@ impl Bar {
                 left: false,
                 transition: None,
                 follow: None,
+                pause: None,
+                edit_after_pause: false,
                 small: HFONT::default(),
                 field: CreateSolidBrush(INPUT),
                 phase: 0,
@@ -524,6 +531,7 @@ impl Bar {
             let before = (self.mode, self.app.clone());
             if (1..=4).contains(&id) {
                 self.mode = id - 1;
+                if self.mode == 3 { self.app.clear(); }
             } else if id >= 10
                 && let Some(name) = apps.into_iter().nth(id - 10)
             {
@@ -655,7 +663,10 @@ impl Bar {
                 SendMessageW(child, WM_SETFONT, Some(WPARAM(face.0 as usize)), None);
                 let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
             }
-            for control in [self.mic, self.expand, self.scope, self.task, self.send] {
+            set(self.mic, if self.pause.is_some() { "Pause microphone" } else { "Start microphone" });
+            let _ = EnableWindow(self.mic, idle || self.pause.is_some());
+            let _ = EnableWindow(self.expand, idle || self.pause.is_some());
+            for control in [self.scope, self.task, self.send] {
                 let _ = EnableWindow(control, idle || (allow && control == self.send));
             }
             for old in [self.font, self.small] {
@@ -708,7 +719,7 @@ impl Bar {
             }
             self.expanded = false;
             set(self.reply, "");
-            set(self.status, "Working");
+            set(self.status, if mic { "Starting mic" } else { "Working" });
             self.layout();
             if sender.send(words).is_err() {
                 self.notice("Session ended. Please retry.");
@@ -849,12 +860,46 @@ impl Bar {
                 continue;
             }
             match update {
+                Update::Event(FrontendEvent::Scope(app)) => {
+                    self.app = app;
+                    self.layout();
+                }
+                Update::Event(FrontendEvent::VoiceActivity(active)) => {
+                    set(self.status, if active { "Hearing you" } else { "Listening" });
+                }
+                Update::Event(FrontendEvent::Progress(label)) => {
+                    // The brain also emits Listening for typed tasks. Only the local mic knows readiness.
+                    if !matches!(label.as_str(), "Listening" | "Paused" | "Voice paused") {
+                        set(self.status, &label);
+                    }
+                }
                 Update::Event(FrontendEvent::Preparing) => set(self.status, "Starting mic"),
-                Update::Event(FrontendEvent::Listening) => set(self.status, "Listening"),
-                Update::Event(FrontendEvent::Working) => set(self.status, "Working"),
+                Update::Event(FrontendEvent::Listening(tx)) => {
+                    self.pause = Some(tx);
+                    set(self.status, "Listening");
+                    self.layout();
+                }
+                Update::Event(FrontendEvent::Paused(tx)) => {
+                    self.follow = Some(tx);
+                    set(self.status, "Paused");
+                    self.expanded = self.edit_after_pause;
+                    self.transition = None;
+                    self.layout();
+                    if self.expanded {
+                        unsafe {
+                            let _ = SetForegroundWindow(self.hwnd);
+                            let _ = SetFocus(Some(self.task));
+                        }
+                    }
+                }
+                Update::Event(FrontendEvent::Working) => {
+                    self.pause = None;
+                    set(self.status, "Working");
+                    self.layout();
+                }
                 Update::Speaking => set(self.status, "Speaking"),
                 Update::Event(FrontendEvent::Speak(_)) => {}
-                Update::Event(FrontendEvent::Transcript(words)) => set(self.reply, &words),
+                Update::Event(FrontendEvent::Transcript(words)) => self.notice(&words),
                 Update::Event(FrontendEvent::Notice(message)) => self.notice(&message),
                 Update::Event(FrontendEvent::FollowUp(send)) => {
                     self.follow = Some(send);
@@ -868,7 +913,7 @@ impl Bar {
                         reply.push_str("\r\n");
                     }
                     reply.push_str(&words);
-                    set(self.reply, &reply);
+                    self.notice(&reply);
                 }
                 Update::Consent(text, answer) => {
                     self.consent = Some(answer);
@@ -886,6 +931,7 @@ impl Bar {
                     if let Some((_, _, worker)) = self.job.take() {
                         let _ = worker.join();
                     }
+                    self.pause = None;
                     self.consent = None;
                     self.follow = None;
                     if !get(self.reply).is_empty() && !cancelled {
@@ -995,6 +1041,13 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         return Some(LRESULT(bar.black.0 as isize));
                     }
                     WM_COMMAND => match wp.0 & 0xffff {
+                        MIC | EXPAND if bar.pause.is_some() => {
+                            bar.edit_after_pause = wp.0 & 0xffff == EXPAND;
+                            if let Some(tx) = bar.pause.take() {
+                                let _ = tx.send(());
+                            }
+                            bar.layout();
+                        }
                         MIC => bar.start(true),
                         EXPAND if bar.idle() => {
                             bar.toggle();
@@ -1163,7 +1216,7 @@ mod tests {
 
     #[test]
     fn icons_draw_visible_marks_at_normal_and_high_dpi() {
-        for size in [24, 48] {
+        for size in [24, 36, 48] {
             for (icon, ink) in [
                 (Icon::Microphone, BLACK),
                 (Icon::Keyboard, WHITE),

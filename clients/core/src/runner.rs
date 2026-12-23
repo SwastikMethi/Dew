@@ -206,9 +206,13 @@ pub fn run_with_output(
 
 pub enum FrontendEvent {
     Preparing,
-    Listening,
+    Listening(std::sync::mpsc::Sender<()>),
+    Paused(std::sync::mpsc::Sender<String>),
     Transcript(String),
     Working,
+    Progress(String),
+    VoiceActivity(bool),
+    Scope(String),
     Reply(String),
     Speak(String),
     FollowUp(std::sync::mpsc::Sender<String>),
@@ -308,14 +312,13 @@ pub fn run_with_frontend(
     let mut talk = interactive && text == "/talk";
     let mut voice = talk || (interactive && text == "/voice");
     let portable = std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
-    if talk && a.mode == Mode::Drive && portable {
-        return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output, &mut frontend);
-    }
+    let drive = a.mode == Mode::Drive && portable;
+    let budget = Duration::from_secs(a.seconds);
     if voice {
         if talk {
             output("Windows listens locally between replies. Transcripts and screen context go to the selected planner. Say stop listening, press Esc, or stay silent to finish.".into());
         }
-        let Some(words) = listen(&mut c, &mut frontend)? else { return Ok(()) };
+        let Some(words) = voice_turn(&mut c, &mut frontend, &mut talk, &mut voice, drive, budget, &mut output)? else { return Ok(()) };
         request = words;
     }
     let sent = c.capture_once()?;
@@ -359,7 +362,7 @@ pub fn run_with_frontend(
         let spoken = voice;
         voice = talk;
         let start = Instant::now();
-        let outcome = wait_for_task(&mut c, None, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
+        let outcome = wait_for_task(&mut c, None, Duration::from_secs(a.seconds), || start.elapsed(), &mut output, &mut frontend);
         // Exit: let go of anything the agent still holds (the Drop does it too,
         // for error paths; this one reports what was released).
         let released = c.release_input();
@@ -407,7 +410,7 @@ pub fn run_with_frontend(
             speak(&c, &mut frontend, if answer.is_empty() { "Task finished." } else { &answer })?;
         }
         if talk {
-            let Some(words) = listen(&mut c, &mut frontend)? else { return Ok(()) };
+            let Some(words) = voice_turn(&mut c, &mut frontend, &mut talk, &mut voice, drive, budget, &mut output)? else { return Ok(()) };
             request = words;
         } else {
             history.push(request);
@@ -433,26 +436,23 @@ pub fn run_with_frontend(
                 };
                 match line.trim() {
                     "" => return Ok(()),
-                    "/talk" if frontend.is_some() => {
-                        if a.mode == Mode::Drive && portable {
-                            return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output, &mut frontend);
-                        }
-                        let Some(words) = listen(&mut c, &mut frontend)? else { return Ok(()) };
-                        request = words;
-                        talk = true;
+                    "/voice" | "/talk" if frontend.is_some() || line.trim() == "/voice" => {
+                        talk = line.trim() == "/talk";
                         voice = true;
-                        break;
-                    }
-                    "/voice" => match listen(&mut c, &mut frontend) {
-                        Ok(Some(words)) => {
-                            voice = true;
-                            request = words;
-                            break;
+                        match voice_turn(&mut c, &mut frontend, &mut talk, &mut voice, drive, budget, &mut output) {
+                            Ok(Some(words)) => {
+                                request = words;
+                                break;
+                            }
+                            Ok(None) if talk || c.stopped() => return Ok(()),
+                            Ok(None) => voice = false,
+                            Err(e) if frontend.is_some() => return Err(e),
+                            Err(e) => {
+                                voice = false;
+                                output(e);
+                            }
                         }
-                        Ok(None) => continue,
-                        Err(e) if frontend.is_some() => return Err(e),
-                        Err(e) => output(e),
-                    },
+                    }
                     "/speak" => {
                         if answer.is_empty() {
                             report(&mut frontend, &mut output, "No spoken answer".into());
@@ -521,6 +521,7 @@ fn drive_talk<T: Transport>(
     budget: Duration,
     output: &mut impl FnMut(String),
     frontend: &mut Frontend<'_>,
+    pause: &mut Pause,
 ) -> Result<(), String> {
     c.direct_voice = true;
     c.finish_prompt()?;
@@ -529,22 +530,30 @@ fn drive_talk<T: Transport>(
     let mut interrupted_request = None;
     let mut ready = false;
     loop {
-        notify(frontend, if ready { FrontendEvent::Listening } else { FrontendEvent::Preparing });
+        if ready { listening(frontend, pause); } else { notify(frontend, FrontendEvent::Preparing); }
         let wait = Instant::now();
         let (words, generation) = loop {
             c.poll_user()?;
             if c.stopped() {
                 return Ok(());
             }
+            if pause.poll() {
+                c.stop_voice();
+                return Ok(());
+            }
+            pause.activity(c.voice_pending(), frontend);
             match c.poll_voice()? {
                 Some(VoiceEvent::Ready) => {
                     ready = true;
-                    notify(frontend, FrontendEvent::Listening);
+                    listening(frontend, pause);
                 }
                 Some(VoiceEvent::Transcript(words, generation)) if !words.trim().is_empty() => {
                     break (words, generation);
                 }
-                Some(VoiceEvent::Transcript(_, _)) => output("Speech unclear. Please repeat.".into()),
+                Some(VoiceEvent::Transcript(_, generation)) => {
+                    c.accept_voice(generation);
+                    report(frontend, output, "Speech unclear. Please repeat.".into());
+                }
                 Some(VoiceEvent::Idle)
                     if interrupted_request.is_none() && !c.voice_pending()
                         && wait.elapsed() >= Duration::from_secs(12) => return Ok(()),
@@ -567,8 +576,8 @@ fn drive_talk<T: Transport>(
         notify(frontend, FrontendEvent::Working);
         if close_window_request(&words) {
             match c.close_current_window() {
-                Ok(()) => output("Sent Alt+F4 to the current window.".into()),
-                Err(reason) => output(format!("Could not close the current window. {reason}")),
+                Ok(()) => report(frontend, output, "Sent Alt+F4 to the current window.".into()),
+                Err(reason) => report(frontend, output, format!("Could not close the current window. {reason}")),
             }
             interrupted_request = None;
             continue;
@@ -582,11 +591,11 @@ fn drive_talk<T: Transport>(
         }
         c.send_text(&request)?;
         let start = Instant::now();
-        let outcome = wait_for_task(c, Some(&request), budget, || start.elapsed(), output);
+        let outcome = wait_for_task(c, Some(&request), budget, || start.elapsed(), output, frontend);
         let answer = c.said.drain(..).collect::<Vec<_>>().join(" ");
         for result in c.results.drain(..) {
             if let Some(error) = result.error {
-                output(format!("{} ok=false {error}", result.cmd_id));
+                report(frontend, output, format!("{} ok=false {error}", result.cmd_id));
             }
         }
         for line in log_lines("log", c.log.drain(..)) {
@@ -670,7 +679,86 @@ fn stop_voice(words: &str) -> bool {
     )
 }
 
-fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>) -> Result<Option<String>, String> {
+#[derive(Default)]
+struct Pause {
+    channel: Option<std::sync::mpsc::Receiver<()>>,
+    requested: bool,
+    activity: bool,
+}
+
+impl Pause {
+    fn activity(&mut self, active: bool, frontend: &mut Frontend<'_>) {
+        if self.activity != active {
+            self.activity = active;
+            notify(frontend, FrontendEvent::VoiceActivity(active));
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        self.requested = self.channel.as_ref().is_some_and(|rx| rx.try_recv().is_ok());
+        self.requested
+    }
+}
+
+#[test]
+fn only_the_current_listening_control_can_pause() {
+    let mut pause = Pause::default();
+    let mut controls = Vec::new();
+    {
+        let mut collect = |event| {
+            if let FrontendEvent::Listening(tx) = event { controls.push(tx); }
+        };
+        listening(&mut Some(&mut collect), &mut pause);
+        listening(&mut Some(&mut collect), &mut pause);
+    }
+    assert!(controls[0].send(()).is_err());
+    assert!(!pause.poll());
+    controls[1].send(()).unwrap();
+    assert!(pause.poll());
+}
+
+fn voice_turn<T: Transport>(
+    c: &mut Client<T>, frontend: &mut Frontend<'_>, talk: &mut bool, voice: &mut bool,
+    drive: bool, budget: Duration, output: &mut impl FnMut(String),
+) -> Result<Option<String>, String> {
+    loop {
+        let mut pause = Pause::default();
+        let words = if drive && *talk {
+            drive_talk(c, budget, output, frontend, &mut pause)?;
+            None
+        } else {
+            listen(c, frontend, &mut pause)?
+        };
+        if !pause.requested { return Ok(words); }
+        let (tx, rx) = std::sync::mpsc::channel();
+        notify(frontend, FrontendEvent::Paused(tx));
+        let line = loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => break line,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => c.finish_prompt()?,
+            }
+        };
+        c.finish_prompt()?;
+        *talk = line == "/talk";
+        *voice = *talk || line == "/voice";
+        if !*voice {
+            c.direct_voice = false;
+            return Ok(Some(line));
+        }
+    }
+}
+
+fn listening(frontend: &mut Frontend<'_>, pause: &mut Pause) {
+    if let Some(events) = frontend {
+        let (tx, rx) = std::sync::mpsc::channel();
+        pause.channel = Some(rx);
+        pause.activity = false;
+        events(FrontendEvent::Listening(tx));
+    }
+}
+
+fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &mut Pause) -> Result<Option<String>, String> {
     c.finish_prompt()?;
     let words = if frontend.is_some() && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
         c.start_voice()?;
@@ -678,9 +766,14 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>) -> Resul
         let start = Instant::now();
         let heard = loop {
             c.poll_user()?;
-            if c.stopped() { break None; }
+            if c.stopped() || pause.poll() { break None; }
+            pause.activity(c.voice_pending(), frontend);
             match c.poll_voice()? {
-                Some(VoiceEvent::Ready) => notify(frontend, FrontendEvent::Listening),
+                Some(VoiceEvent::Ready) => listening(frontend, pause),
+                Some(VoiceEvent::Transcript(words, generation)) if words.trim().is_empty() => {
+                    c.accept_voice(generation);
+                    notify(frontend, FrontendEvent::Notice("Speech unclear. Please repeat.".into()));
+                }
                 Some(VoiceEvent::Transcript(words, _)) => break checked_words(&words)?,
                 Some(VoiceEvent::Idle) => break None,
                 _ if start.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
@@ -690,7 +783,7 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>) -> Resul
         c.stop_voice();
         heard
     } else {
-        notify(frontend, FrontendEvent::Listening);
+        listening(frontend, pause);
         voice_request(c)?
     };
     c.finish_prompt()?;
@@ -758,6 +851,7 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     output: &mut impl FnMut(String),
+    frontend: &mut Frontend<'_>,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     let mut active_task = None;
@@ -779,14 +873,15 @@ fn wait_for_task<T: Transport>(
             Some(BrainEvent::Label(l)) => {
                 let clean: String = l.label.chars().filter(|c| !c.is_control()).take(40).collect();
                 if !clean.is_empty() {
+                    notify(frontend, FrontendEvent::Progress(clean.clone()));
                     output(clean);
                 }
             }
             Some(BrainEvent::TaskUpdated(t)) => {
-                if t.state == "active" && expected_title == Some(t.title.as_str()) && active_task.is_none() {
+                if t.state == "active" && expected_title.is_none_or(|title| title == t.title) && active_task.is_none() {
                     active_task = Some(t.task_id.clone());
                 }
-                if expected_title.is_none() || active_task.as_ref() == Some(&t.task_id) {
+                if (expected_title.is_none() && active_task.is_none()) || active_task.as_ref() == Some(&t.task_id) {
                     match t.state.as_str() {
                         "done" => return Ok(()),
                         "stopped" => return Err(failure.unwrap_or_else(|| "task stopped".into())),
@@ -1152,7 +1247,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {});
+            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -1178,7 +1273,7 @@ mod tests {
             }
             c.start(Duration::from_secs(1)).unwrap();
             let started = Instant::now();
-            let result = wait_for_task(&mut c, expected, Duration::from_secs(2), || started.elapsed(), &mut |_| {});
+            let result = wait_for_task(&mut c, expected, Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
             assert_eq!(result, Err(reason.into()));
         }
     }
@@ -1202,7 +1297,7 @@ mod tests {
                 brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task)).unwrap();
             }
             let started = Instant::now();
-            let result = wait_for_task(&mut c, Some("same request"), Duration::from_secs(2), || started.elapsed(), &mut |_| {});
+            let result = wait_for_task(&mut c, Some("same request"), Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
             assert_eq!(result, if state == "done" { Ok(()) } else { Err("task stopped".into()) });
         }
     }
@@ -1238,7 +1333,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {});
+            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
