@@ -215,6 +215,7 @@ pub enum FrontendEvent {
     Scope(String),
     Reply(String),
     TaskFinished(u64),
+    CheckInterrupt(std::sync::mpsc::Sender<bool>),
     Speak {
         words: String,
         done: std::sync::mpsc::Sender<Result<(), String>>,
@@ -552,8 +553,12 @@ fn finish_audio<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, au
     use std::sync::mpsc;
     loop {
         c.finish_prompt()?;
+        if c.voice_pending() {
+            audio.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         match audio.finished.recv_timeout(Duration::from_millis(25)) {
             Ok(Ok(())) => return Ok(()),
+            Ok(Err(_)) if audio.cancel.load(std::sync::atomic::Ordering::Acquire) => return Ok(()),
             Ok(Err(error)) => {
                 notify(frontend, FrontendEvent::Notice(error));
                 return Ok(());
@@ -578,6 +583,9 @@ fn drive_talk<T: Transport>(
     c.finish_prompt()?;
     c.start_voice()?;
     output("Listening during Drive. Speak to interrupt. Press Esc twice to stop.".into());
+    let (check, setting) = std::sync::mpsc::channel();
+    notify(frontend, FrontendEvent::CheckInterrupt(check));
+    let interruptible = setting.try_recv().unwrap_or(false);
     let mut interrupted_request = None;
     let mut ready = false;
     loop {
@@ -679,21 +687,36 @@ fn drive_talk<T: Transport>(
             outcome?;
             output(format!("Drive finished in {} ms", start.elapsed().as_millis()));
             if !sentences.is_empty() && (frontend.is_none() || !failed_action) {
-                // Untagged Say events can claim success. Keep them behind the task result.
-                c.stop_voice();
-                if frontend.is_some() {
-                    for sentence in sentences {
-                        c.poll_user()?;
-                        if c.stopped() { return Ok(()); }
-                        notify(frontend, FrontendEvent::Reply(sentence.clone()));
-                        speak(c, frontend, &sentence)?;
-                    }
-                } else {
-                    c.speak(&sentences.join(" "))?;
-                }
+                // Only read-only Guide streams before acknowledgement. Drive waits for success.
+                if !interruptible { c.stop_voice(); }
+                let answer = sentences.join(" ");
+                notify(frontend, FrontendEvent::Reply(answer.clone()));
+                speak(c, frontend, &answer)?;
                 c.finish_prompt()?;
-                if c.stopped() {
-                    return Ok(());
+                if c.stopped() { return Ok(()); }
+                if interruptible {
+                    // Keep echo and buffered speaker tails out of the next command.
+                    // Only a whole-utterance Stop can end the session during overlap.
+                    let tail = Instant::now();
+                    while !c.voice_pending() && tail.elapsed() < Duration::from_millis(350) {
+                        c.finish_prompt()?;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if c.voice_pending() {
+                        c.release_input();
+                        notify(frontend, FrontendEvent::Progress("Interrupted".into()));
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_secs(6) {
+                            c.finish_prompt()?;
+                            if let Some(VoiceEvent::Transcript(text, _)) = c.poll_voice()? {
+                                if !text.trim().is_empty() && stop_voice(&text) { return Ok(()); }
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        notify(frontend, FrontendEvent::Notice("Speech stopped. Repeat your request when listening.".into()));
+                    }
+                    c.stop_voice();
                 }
                 c.start_voice()?;
                 ready = false;
@@ -1341,6 +1364,40 @@ mod tests {
             let outcome = wait_for_task(&mut c, None, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn onset_cancels_audio_before_the_transcript() {
+        use crate::backend::Input;
+        use std::sync::atomic::Ordering;
+        struct Onset;
+        impl Input for Onset {
+            fn name(&self) -> &'static str { "test" }
+            fn voice_onset(&self) -> u64 { 1 }
+            fn post(&mut self, _: &[crate::plan::PlannedEvent], _: Mode,
+                    _: Option<crate::privacy::TargetBinding>) -> Result<&'static str, String> {
+                panic!("no desktop input during overlap")
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> { Ok(vec![]) }
+        }
+        let (mut backends, _) = fakes::backends(None);
+        backends.input = Box::new(Onset);
+        let mut c = Client::new(ClientConfig::new("test"), crate::transport::mem_pair().0, backends);
+        let mut ui = |event| match event {
+            FrontendEvent::Speak { done, cancel, .. } => {
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        if cancel.load(Ordering::Acquire) {
+                            done.send(Err("interrupted".into())).unwrap();
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+            }
+            _ => panic!("expected cancellation without playback error"),
+        };
+        speak(&mut c, &mut Some(&mut ui), "Long answer").unwrap();
     }
 
     #[test]

@@ -335,7 +335,8 @@ enum Update {
     Event(FrontendEvent),
     Consent(String, Sender<bool>),
     Finished(Result<(), String>),
-    Speaking,
+    Speaking(Arc<AtomicBool>),
+    Silent,
     LocalVoice,
 }
 
@@ -345,6 +346,8 @@ struct Bar {
     expand: HWND,
     stop: HWND,
     send: HWND,
+    playback: Option<Arc<AtomicBool>>,
+    interruptible: bool,
     question: bool,
     cloud: bool,
     mode: usize,
@@ -452,6 +455,8 @@ impl Bar {
                 stop: button(w!("Stop"), STOP)?,
                 send: button(w!("Send"), SEND)?,
                 app: String::new(),
+                playback: None,
+                interruptible: false,
                 question: false,
                 cloud: false,
                 mode: 0,
@@ -539,6 +544,8 @@ impl Bar {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, checked(!self.cloud), 6, w!("Local AI voice (Kokoro)"));
             let _ = AppendMenuW(menu, checked(self.cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
+            let _ = AppendMenuW(menu, checked(!self.interruptible), 8, w!("Take turns (speakers)"));
+            let _ = AppendMenuW(menu, checked(self.interruptible), 9, w!("Interrupt by voice (Drive /talk, headset)"));
             let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
             let mut pos = RECT::default();
             let _ = GetWindowRect(self.scope, &mut pos);
@@ -554,6 +561,10 @@ impl Bar {
             )
             .0 as usize;
             let _ = DestroyMenu(menu);
+            if id == 8 || id == 9 {
+                self.interruptible = id == 9;
+                return;
+            }
             if id == 6 || id == 7 {
                 self.cloud = id == 7;
                 return;
@@ -700,8 +711,8 @@ impl Bar {
                 SendMessageW(child, WM_SETFONT, Some(WPARAM(face.0 as usize)), None);
                 let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
             }
-            set(self.mic, if self.pause.is_some() { "Pause microphone" } else { "Start microphone" });
-            let _ = EnableWindow(self.mic, idle || self.pause.is_some());
+            set(self.mic, if self.playback.is_some() { "Interrupt speech" } else if self.pause.is_some() { "Pause microphone" } else { "Start microphone" });
+            let _ = EnableWindow(self.mic, idle || self.pause.is_some() || self.playback.is_some());
             let _ = EnableWindow(self.expand, idle || self.pause.is_some());
             for control in [self.scope, self.task, self.send] {
                 let _ = EnableWindow(control, idle || (allow && control == self.send));
@@ -796,6 +807,7 @@ impl Bar {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let port = freefall_client_core::transport::loopback_addr(&args.brain).ok().map(|a| a.port());
+        let interruptible = self.interruptible;
         let cloud = self.cloud;
         let cancelled = stop.clone();
         let worker = std::thread::spawn(move || {
@@ -809,12 +821,13 @@ impl Bar {
                 let init = super::init();
                 let mut voice = super::audio::BarVoice::new(cloud);
                 while let Ok((words, done, cancel)) = playback.recv() {
-                    let _ = speech_ui.send(Update::Speaking);
+                    let _ = speech_ui.send(Update::Speaking(cancel.clone()));
                     let result = init.clone().and_then(|()| {
                         voice.speak(&words, || {
                             let _ = speech_ui.send(Update::LocalVoice);
                         }, || cancel.load(Ordering::Acquire) || speech_stop.load(Ordering::Acquire))
                     });
+                    let _ = speech_ui.send(Update::Silent);
                     let _ = done.send(result);
                 }
                 if init.is_ok() {
@@ -825,7 +838,9 @@ impl Bar {
             let frontend = crate::WindowFrontend {
                 stop: task_stop,
                 events: Box::new(move |e| {
-                    if let FrontendEvent::TaskFinished(id) = e {
+                    if let FrontendEvent::CheckInterrupt(check) = e {
+                        let _ = check.send(interruptible);
+                    } else if let FrontendEvent::TaskFinished(id) = e {
                         if port.and_then(|p| needs_reply(p, id)) == Some(true) {
                             let _ = reply.send(Update::NeedsReply);
                         }
@@ -958,7 +973,16 @@ impl Bar {
                     self.layout();
                 }
                 Update::LocalVoice => set(self.status, "Local voice"),
-                Update::Speaking => set(self.status, "Speaking"),
+                Update::Event(FrontendEvent::CheckInterrupt(_)) => {}
+                Update::Speaking(cancel) => {
+                    self.playback = Some(cancel);
+                    set(self.status, "Speaking");
+                    self.layout();
+                }
+                Update::Silent => {
+                    self.playback = None;
+                    self.layout();
+                }
                 Update::Event(FrontendEvent::Speak { .. }) => {}
                 Update::Event(FrontendEvent::Transcript(words)) => self.notice(&words),
                 Update::Event(FrontendEvent::Notice(message)) => self.notice(&message),
@@ -986,6 +1010,7 @@ impl Bar {
                     set(self.status, "Share?");
                 }
                 Update::Finished(result) => {
+                    self.playback = None;
                     self.question = false;
                     let cancelled = cancelled
                         || result.as_ref().err().map(String::as_str)
@@ -1103,6 +1128,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         return Some(LRESULT(bar.black.0 as isize));
                     }
                     WM_COMMAND => match wp.0 & 0xffff {
+                        MIC if bar.playback.is_some() => {
+                            if let Some(cancel) = &bar.playback {
+                                cancel.store(true, Ordering::Release);
+                                set(bar.status, "Interrupted");
+                            }
+                        }
                         MIC | EXPAND if bar.pause.is_some() => {
                             bar.edit_after_pause = wp.0 & 0xffff == EXPAND;
                             if let Some(tx) = bar.pause.take() {
