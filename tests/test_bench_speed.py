@@ -151,7 +151,7 @@ def test_trace_runs_offline_through_the_real_wire(bench, tmp_path, monkeypatch, 
     assert click["ok"] and click["pointer_ms"] is not None and click["pointer_ms"] <= click["action_ms"], click
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+@pytest.mark.skipif(sys.platform == "win32", reason="the Codex stub is a Unix executable script")
 def test_codex_stub_planner_runs_a_task_with_its_start_up_delay(bench, tmp_path, monkeypatch):
     """--planner codex-stub: the chatgpt: provider on tests/codex_stub.py, a
     fresh app-server per run that takes --codex-start-ms to answer."""

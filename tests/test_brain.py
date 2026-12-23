@@ -545,3 +545,15 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def test_uncapped_task_can_finish_after_ten_turns():
+    script = [f'click {50 + i * 50} 100\n' for i in range(11)] + ['done "ok"\n']
+    brain, provider, _, _ = make(script, max_turns=None, max_seconds=None, dry_run=True)
+
+    async def advance_clock(*_):
+        brain.clock.t0_mono -= 301
+
+    with patch.object(brain, "ground_target", advance_clock):
+        result = asyncio.run(brain.run("test"))
+    assert result.status == "done" and len(provider.calls) == 12

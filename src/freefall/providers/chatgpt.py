@@ -6,7 +6,8 @@ line). People with a ChatGPT plan can then run Freefall without an API key.
 
 What Freefall does and does not do here:
 
-- It finds `codex` in the usual install folders, then absolute PATH folders
+- On Windows it uses only the registered OpenAI desktop package under WindowsApps.
+  On Unix it finds `codex` in the usual install folders, then absolute PATH folders
   (never empty, relative or current-folder entries), or takes an absolute
   `codex_bin` / FREEFALL_CODEX_BIN. The file and its folder must be owned by
   root or the user and not writable by others. It never installs or downloads
@@ -54,8 +55,8 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
+    'Freefall grammar from your instructions (for example: press enter, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
 TOOL_SPEC: dict[str, Any] = {
@@ -125,6 +126,11 @@ INSTALL_HINT = (
     "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path."
 )
 MODEL_NOT_ON_PLAN = re.compile(r"model_not_found|model is not supported|model[^.]{0,80}does not exist", re.I)
+if os.name == "nt":
+    INSTALL_HINT = (
+        "Freefall could not find a trusted Codex CLI. Install the OpenAI desktop app from the Microsoft Store "
+        "on the system drive, sign in with ChatGPT and clear any custom FREEFALL_CODEX_BIN or codex_bin."
+    )
 
 
 def codex_error(prefix: str, err: Any, model: str | None) -> str:
@@ -184,9 +190,35 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def _windows_codex() -> str | None:
+    """Use Windows' package registration and protected install root, never PATH or npm shims."""
+    from ctypes import byref, c_uint, c_wchar_p, create_unicode_buffer, windll
+
+    family = "OpenAI.Codex_2p2nqsd0c76g0"
+    packages = windll.kernel32.GetPackagesByPackageFamily
+    count, size = c_uint(), c_uint()
+    if packages(family, byref(count), None, byref(size), None) != 122:  # ERROR_INSUFFICIENT_BUFFER
+        return None
+    names = (c_wchar_p * count.value)()
+    buffer = create_unicode_buffer(size.value)
+    if packages(family, byref(count), names, byref(size), buffer):
+        return None
+    program_files = create_unicode_buffer(260)
+    if windll.shell32.SHGetFolderPathW(None, 0x26, None, 0, program_files):  # CSIDL_PROGRAM_FILES
+        return None
+    root = Path(program_files.value) / "WindowsApps"
+    for name in names[: count.value]:
+        exe = root / name / "app" / "resources" / "codex.exe"
+        try:
+            if exe.is_file() and exe.resolve(strict=True) == exe:
+                return str(exe)
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
+    if os.name != "nt" and not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
             "are unavailable on this platform. Choose another provider."
@@ -196,7 +228,7 @@ def ownership_issue() -> str | None:
 
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
-    if ownership_issue():
+    if not hasattr(os, "getuid"):
         return False
     try:
         st = path.stat()
@@ -243,15 +275,21 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     """Absolute path to the user's Codex CLI, or None. Looks only; never installs.
 
     An explicit `codex_bin` / FREEFALL_CODEX_BIN must be an absolute path to
-    a trusted executable, and nothing else is tried. Otherwise the usual install
+    a trusted executable, and nothing else is tried. On Windows only the
+    packaged executable is trusted. On Unix the usual install
     folders come first, then absolute PATH folders (empty, relative and
     current-folder entries are skipped). Every candidate must pass
     `trusted_executable`. Callers keep the returned path and use it for every
     Codex command they run."""
-    if ownership_issue():
-        return None
     env = os.environ if env is None else env
     explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    if os.name == "nt":
+        packaged = _windows_codex()
+        if explicit and (not packaged or Path(explicit) != Path(packaged)):
+            return None
+        return packaged
+    if ownership_issue():
+        return None
     if explicit:
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
@@ -289,6 +327,8 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+if os.name == "nt":
+    _ENV_KEEP.update({"SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PROGRAMDATA"})
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -297,6 +337,9 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if os.name == "nt":
+        out["PATH"] = os.path.dirname(codex)
+        return out
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
@@ -318,7 +361,8 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
         return subprocess.run(
             argv,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
@@ -692,6 +736,9 @@ async def shared_client(
             # one to see it (public #1533).
             await client.close()
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+        if os.name == "nt" and client.account.get("type") != "chatgpt":
+            await client.close()
+            raise ProviderError(f"Freefall requires a ChatGPT sign-in on Windows. {SIGN_IN_HINT}")
         _CLIENTS[key] = client
         return client
 

@@ -35,6 +35,9 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    voice: std::sync::Mutex<Option<super::audio::ParakeetWorker>>,
+    voice_stream: Option<super::audio::ParakeetWorker>,
+    accepted_voice: u64,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -249,6 +252,12 @@ impl WinInput {
         // Checked again before each typed character after the first (#939
         // review): Esc, a takeover, a held modifier or another window in
         // front stops the line within one pause.
+        let worker = self.voice_stream.as_ref();
+        let accepted = self.accepted_voice;
+        let speech_pending = || worker.is_some_and(|w| w.onset() != accepted);
+        if speech_pending() {
+            return Err("interrupted: speech detected".into());
+        }
         let user_input = monitor::user_input_count;
         // SAFETY: GetAsyncKeyState only reads key state.
         let modifiers =
@@ -266,6 +275,9 @@ impl WinInput {
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
+                if speech_pending() {
+                    return Err("interrupted: speech detected".into());
+                }
                 watch.check(held)
             },
         );
@@ -276,6 +288,106 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn focused_window(&self) -> Option<usize> {
+        // SAFETY: this only reads the foreground window handle.
+        let hwnd = unsafe { GetForegroundWindow() }.0 as usize;
+        (hwnd != 0).then_some(hwnd)
+    }
+
+    fn start_voice(&mut self) -> Result<(), String> {
+        let mut worker = super::audio::ParakeetWorker::start()?;
+        worker.start_stream()?;
+        self.accepted_voice = 0;
+        self.voice_stream = Some(worker);
+        Ok(())
+    }
+
+    fn stop_voice(&mut self) {
+        self.voice_stream = None;
+    }
+
+    fn voice_onset(&self) -> u64 {
+        self.voice_stream.as_ref().map_or(0, |w| {
+            let generation = w.onset();
+            if generation != self.accepted_voice { generation } else { 0 }
+        })
+    }
+
+    fn poll_voice(&self) -> Result<Option<freefall_client_core::backend::VoiceEvent>, String> {
+        match &self.voice_stream {
+            Some(worker) => worker.poll(),
+            None => Ok(None),
+        }
+    }
+
+    fn accept_voice(&mut self, generation: u64) {
+        self.accepted_voice = generation;
+    }
+
+    fn dictate(&self) -> Result<String, String> {
+        super::audio::dictate(&self.voice).map_err(|e| format!("Windows dictation unavailable: {e}"))
+    }
+
+    fn speak(&self, text: &str) -> Result<(), String> {
+        super::audio::speak(text).map_err(|e| format!("Windows speech unavailable: {e}"))
+    }
+
+    fn drive_state(&self) -> Option<(freefall_client_core::protocol::Point, Option<String>)> {
+        use freefall_client_core::protocol::Point;
+        let mut p = POINT::default();
+        // SAFETY: reads the current cursor position and foreground window.
+        let hwnd = unsafe {
+            GetCursorPos(&mut p).ok()?;
+            GetForegroundWindow()
+        };
+        let app = probe::image_path(probe::owner_of(hwnd).0)
+            .and_then(|path| std::path::Path::new(&path).file_stem()?.to_str().map(str::to_owned));
+        Some((
+            Point {
+                x: p.x.into(),
+                y: p.y.into(),
+            },
+            app,
+        ))
+    }
+
+    fn preview_link(&self, name: &str) -> Result<bool, String> {
+        if let Some(reason) = freefall_lines::links::link_error(name) {
+            return Err(reason.into());
+        }
+        Ok(name
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")))
+    }
+
+    fn open(&self, name: &str) -> Result<&'static str, String> {
+        super::open::launch(name.trim())
+    }
+
+    fn confirm(&self, summary: &str) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::{HSTRING, w};
+        if summary.len() > 4096 || summary.chars().any(char::is_control) {
+            return false;
+        }
+        let message = HSTRING::from(format!("Allow this Freefall action?\n\n{summary}"));
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{PCWSTR, s};
+        let flags = MB_YESNO | MB_DEFBUTTON2 | MB_TOPMOST;
+        type Prompt = unsafe extern "system" fn(isize, PCWSTR, PCWSTR, u32, u16, u32) -> i32;
+        // SAFETY: user32 stays loaded. Missing timeout support denies the action.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(w!("user32.dll")) else {
+                return false;
+            };
+            let Some(proc) = GetProcAddress(module, s!("MessageBoxTimeoutW")) else {
+                return false;
+            };
+            let prompt: Prompt = std::mem::transmute(proc);
+            prompt(0, PCWSTR(message.as_ptr()), w!("Freefall"), flags.0, 0, 55_000) == IDYES.0
+        }
+    }
+
     fn name(&self) -> &'static str {
         "win32"
     }
@@ -324,4 +436,13 @@ impl WinInput {
         }
         Ok(names)
     }
+}
+
+#[test]
+fn browser_preview_checks_links_without_launching() {
+    use freefall_client_core::backend::Input;
+    let input = WinInput::default();
+    assert_eq!(input.preview_link("https://example.com"), Ok(true));
+    assert_eq!(input.preview_link("notepad"), Ok(false));
+    assert!(input.preview_link("file:///unsafe").is_err());
 }

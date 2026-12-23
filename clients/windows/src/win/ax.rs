@@ -67,6 +67,7 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
 }
 
 pub struct WinAx {
+    foreground_only: bool,
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
     uia: IUIAutomation,
@@ -77,6 +78,11 @@ pub struct WinAx {
 }
 
 impl WinAx {
+    pub fn foreground_only(mut self, enabled: bool) -> Self {
+        self.foreground_only = enabled;
+        self
+    }
+
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
@@ -96,6 +102,7 @@ impl WinAx {
                 .map_err(err("tree filter"))?;
             Ok(WinAx {
                 background,
+                foreground_only: false,
                 uia,
                 cache,
                 store: Vec::new(),
@@ -195,6 +202,35 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    fn guide(
+        &self,
+        line: &str,
+        mapping: &freefall_client_core::plan::Mapping,
+        target: TargetBinding,
+    ) -> Result<Option<String>, String> {
+        super::overlay::show(line, mapping, target, &self.last)
+    }
+
+    fn foreground(&self) -> Option<(TargetBinding, isize)> {
+        // SAFETY: read-only foreground window lookup.
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow};
+        // SAFETY: do not read an app on a different monitor from the shared primary display.
+        unsafe {
+            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONULL);
+            if primary.0.is_null() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != primary {
+                return None;
+            }
+        }
+        let pid = probe::owner_of(hwnd).0;
+        let start_time = probe::start_time(pid)?;
+        Some((TargetBinding { pid, start_time }, hwnd.0 as isize))
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
@@ -211,6 +247,9 @@ impl Accessibility for WinAx {
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         for hwnd in winlist::ax_windows(&classes) {
+            if self.foreground_only && self.foreground() != Some((target, hwnd)) {
+                continue;
+            }
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));

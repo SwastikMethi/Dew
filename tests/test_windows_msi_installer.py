@@ -198,7 +198,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         assert needle in CHECK, needle
 
 
-def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
+def test_the_launcher_starts_the_brain_once_and_defaults_to_preview():
     assert START.isascii()
     lines = [ln.strip() for ln in START.splitlines() if not ln.strip().lower().startswith(("rem", "echo"))]
     body = "\n".join(lines)
@@ -214,13 +214,13 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
     # Says plainly, before anything, that the Windows preview does not act yet.
-    notice = START.index("It does not click or type yet.")
+    notice = START.index("Preview does not click or type.")
     assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
     assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
-    # A typed task stays text: delayed expansion, quotes dropped, one argument.
-    assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
-    assert '"!CLIENT!" --text "!TASK!"' in body
-    assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
+    assert 'set "TERRA_MODE=dry-run"' in body
+    assert 'set "TERRA_MODE=drive"' in body and 'if errorlevel 4 goto drive' in body
+    assert '"%TERRA_CLIENT%" --settings' in body and "-I -B -m freefall.windows_launcher" in body
+
 
 
 _FAKE_CLIENT = r"""@echo off
@@ -247,7 +247,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     script = START.replace(r"bin\freefall-windows.exe", r"bin\freefall-windows.cmd")
     script = script.replace('"%CLIENT%" --fake', 'call "%CLIENT%" --fake')
     script = script.replace('start "Freefall brain" /min "%HERE%', 'call "%HERE%')
-    script = script.replace('set /p "TASK=What should Freefall do? "', "echo TASK-PROMPT& exit /b 0")
+    script = script.replace(':menu', "echo TASK-PROMPT& exit /b 0")
     # The owner token comes from the bundled Python; the stand-in prints a fixed one.
     token_call = 'call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"'
     assert token_call in script

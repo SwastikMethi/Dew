@@ -1,7 +1,7 @@
 @echo off
 rem Freefall (the Start menu entry): start the bundled brain in its own window
 rem unless one already answers, then ask for tasks and run each one with the
-rem Windows client in its default mode, dry-run: nothing is clicked or typed.
+rem Windows client in Preview unless Drive is explicitly selected.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem freefall-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
@@ -10,7 +10,7 @@ set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
 
 echo Windows preview: Freefall plans each task and shows what it would do.
-echo It does not click or type yet.
+echo Preview does not click or type. Drive shares the primary screen and controls input across apps.
 echo.
 
 rem Is a brain answering? --fake: fake backends, so the check installs no
@@ -25,6 +25,7 @@ rem the environment from elsewhere would make the client refuse every brain.
 set "FREEFALL_OWNER_TOKEN="
 set "FREEFALL_OWNER_BRAIN="
 if not exist "%CLIENT%" goto no_client
+if "%FREEFALL_TERRA_PORTABLE%"=="1" goto portable
 "%CLIENT%" --fake >nul 2>&1
 set "CODE=%errorlevel%"
 if "%CODE%"=="0" goto ready
@@ -98,15 +99,41 @@ echo Freefall is ready. Esc twice stops a task.
 echo The brain keeps running in its own window; close that window to stop it.
 echo.
 
-:ask
-set "TASK="
-set /p "TASK=What should Freefall do? "
-if not defined TASK goto ask
-rem Delayed expansion keeps & | < > ^ in the task as text; quotes are dropped
-rem so the task stays one argument.
-setlocal EnableDelayedExpansion
-set "TASK=!TASK:"=!"
-"!CLIENT!" --text "!TASK!"
-endlocal
+set "TERRA_BRAIN=ws://127.0.0.1:8765/v1/session"
+goto controls
+
+:portable
+set "TERRA_BRAIN=ws://127.0.0.1:18765/v1/session"
+:controls
+set "TERRA_CLIENT=%CLIENT%"
+set "FREEFALL_FOLLOW_UP=1"
+:menu
+echo Freefall is ready.
+echo Preview, Guide and Background share the selected app with the configured planner.
+echo Drive shares the primary screen and foreground controls with the planner and uses real input across apps.
+if "%FREEFALL_TERRA_PORTABLE%"=="1" echo Planner: GPT-6.1 Terra via ChatGPT. Websites need an address, e.g. open youtube.com.
+echo Close sensitive windows first. Press Esc twice to stop.
+set "TERRA_APP="
+set "TERRA_TASK="
+set "TERRA_MODE=dry-run"
+"%SystemRoot%\System32\choice.exe" /c PBGDSQ /m "Preview, Background, Guide, Drive, Settings or Quit"
+if errorlevel 6 exit /b
+if errorlevel 5 goto settings
+if errorlevel 4 goto drive
+if errorlevel 3 (
+    set "TERRA_MODE=guide"
+) else if errorlevel 2 set "TERRA_MODE=background"
+set /p "TERRA_APP=Open app name (e.g. notepad), or Enter to quit: "
+if not defined TERRA_APP exit /b 0
+goto task
+:settings
+"%TERRA_CLIENT%" --settings
+goto menu
+:drive
+set "TERRA_MODE=drive"
+:task
+set /p "TERRA_TASK=Task, /talk for conversation, or /voice for one request: "
+if not defined TERRA_TASK exit /b 0
+"%HERE%brain\python\python.exe" -I -B -m freefall.windows_launcher
 echo.
-goto ask
+goto menu

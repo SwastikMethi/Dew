@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -412,10 +413,10 @@ class Session:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
-    async def label(self, value):
-        if value in ("Paused", "Listening"):
+    async def label(self, value, *, repeat=False):
+        if value in ("Paused", "Voice paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        if repeat or value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
 
@@ -440,6 +441,10 @@ class Session:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
             raise ValueError("drive requires explicit app consent")
+
+    def accepts_elements(self):
+        desktop = self.platform == "windows" and self.mode == "drive" and self.owner and self.consent
+        return not self.local and bool(self.target_app or (desktop and not self.private_capture))
 
     def scripted_ok(self, mode):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -811,7 +816,11 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    if (d.get("terra_voice") is True and self.owner and self.platform == "windows"
+                            and not replay and self.cfg.provider == "chatgpt:gpt-6.1-terra"):
+                        await self.start(d["text"], user=True, provider=self.cfg.provider, direct_voice=True)
+                    else:
+                        await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -843,7 +852,7 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                await self.stop(voice_pause=d.get("scope") == "voice")
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -871,9 +880,7 @@ class Session:
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
-                # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
+                if not self.accepts_elements():
                     raise ValueError("element tables need a client with a target app")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
@@ -981,6 +988,17 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
+    @property
+    def terra_drive(self) -> bool:
+        return (
+            self.mode == "drive" and self.platform == "windows" and self.owner
+            and os.getenv("FREEFALL_TERRA_PORTABLE") == "1"
+        )
+
+    @property
+    def task_timeout(self) -> float | None:
+        return None if self.terra_drive else self.cfg.max_seconds
+
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
@@ -1005,15 +1023,15 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if self.accepts_elements() else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.turns_for(self.mode),
-                max_seconds=cfg.max_seconds,
+                max_turns=None if self.terra_drive and not cfg.max_turns else cfg.turns_for(self.mode),
+                max_seconds=self.task_timeout,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
@@ -1093,7 +1111,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, direct_voice=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1130,6 +1148,8 @@ class Session:
         self.mode = mode or self.mode
         try:
             b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+            if direct_voice:
+                b.gate.confirmations = False
         except Exception:
             self.mode = previous
             raise
@@ -1229,7 +1249,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.task_timeout):
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -1352,7 +1372,7 @@ class Session:
         b = None
         status = "stopped"
         try:
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.task_timeout):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
@@ -1499,7 +1519,7 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
-                elements = self.elements if self.target_app and not self.local else None
+                elements = self.elements if self.accepts_elements() else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
@@ -1659,7 +1679,7 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, *, voice_pause=False):
         self.stopping = True
         try:
             cancelled = []
@@ -1693,7 +1713,11 @@ class Session:
             # Never leave the session busy for good, even when the caller is
             # cancelled while waiting.
             self.stopping = False
-        if notify:
+        if voice_pause:
+            # This acknowledgement also marks the end of the old task updates.
+            await self.publish_tasks()
+            await self.label("Voice paused", repeat=True)
+        elif notify:
             await self.label("Paused")
             await self.publish_tasks()
 

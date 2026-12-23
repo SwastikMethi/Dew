@@ -173,9 +173,51 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+fn drive_path() -> Option<PathBuf> {
+    Some(default_path()?.with_file_name("allow-drive"))
+}
+
+fn enabled(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|data| data == b"enabled")
+}
+
+pub fn drive_allowed() -> bool {
+    drive_path().is_some_and(|p| enabled(&p))
+}
+
+pub fn drive_settings() -> Result<(), String> {
+    let path = drive_path().ok_or("No user profile")?;
+    let state = if enabled(&path) { "on" } else { "off" };
+    let answer = ask_terminal(&format!(
+        "Allow Drive is {state}. Drive shares the primary screen, including other visible apps and foreground controls, with the configured provider and controls your real mouse and keyboard across apps. Esc twice stops it. Type ON or OFF, or Enter to keep: "
+    )).ok_or("Settings require an interactive terminal")?;
+    let value = match answer.trim() {
+        "ON" => "enabled",
+        "OFF" => "disabled",
+        "" => return Ok(()),
+        _ => return Err("Setting unchanged. Use ON or OFF.".into()),
+    };
+    create_private_dir(path.parent().ok_or("No settings directory")?)
+        .and_then(|_| std::fs::write(&path, value))
+        .map_err(|e| e.to_string())?;
+    eprintln!("Drive {value}");
+    Ok(())
+}
+
+#[test]
+fn drive_requires_exact_opt_in() {
+    let path = std::env::temp_dir().join(format!("freefall-drive-{}", std::process::id()));
+    assert!(!enabled(&path));
+    for value in ["enabled", "enabled!", "disabled"] {
+        std::fs::write(&path, value).unwrap();
+        assert_eq!(enabled(&path), value == "enabled");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 /// The question on stderr, the answer from stdin; None when stdin is not a
 /// terminal (a menu entry, a pipe) or at end of input.
-fn ask_terminal(question: &str) -> Option<String> {
+pub(crate) fn ask_terminal(question: &str) -> Option<String> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return None;

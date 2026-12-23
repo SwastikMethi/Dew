@@ -41,6 +41,20 @@ pub enum AxAction {
 }
 
 pub trait Accessibility {
+    fn guide(
+        &self,
+        _line: &str,
+        _mapping: &crate::plan::Mapping,
+        _target: TargetBinding,
+    ) -> Result<Option<String>, String> {
+        Err("Guide overlay unavailable".into())
+    }
+
+    /// Foreground process and window, for authorized desktop Drive only.
+    fn foreground(&self) -> Option<(TargetBinding, isize)> {
+        None
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
@@ -50,7 +64,56 @@ pub trait Accessibility {
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
 }
 
+pub enum VoiceEvent {
+    Transcript(String, u64),
+    Idle,
+}
+
 pub trait Input {
+    fn start_voice(&mut self) -> Result<(), String> {
+        Err("Continuous voice unavailable".into())
+    }
+
+    fn stop_voice(&mut self) {}
+
+    fn voice_onset(&self) -> u64 {
+        0
+    }
+
+    fn poll_voice(&self) -> Result<Option<VoiceEvent>, String> {
+        Ok(None)
+    }
+
+    fn accept_voice(&mut self, _generation: u64) {}
+
+    fn focused_window(&self) -> Option<usize> {
+        None
+    }
+
+    fn dictate(&self) -> Result<String, String> {
+        Err("Dictation unavailable".into())
+    }
+
+    fn speak(&self, _text: &str) -> Result<(), String> {
+        Err("Speech unavailable".into())
+    }
+
+    fn drive_state(&self) -> Option<(crate::protocol::Point, Option<String>)> {
+        None
+    }
+
+    fn confirm(&self, _summary: &str) -> bool {
+        false
+    }
+
+    fn preview_link(&self, _name: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn open(&self, _name: &str) -> Result<&'static str, String> {
+        Err("bad_command: opening is unavailable".into())
+    }
+
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// Post events. Background mode delivers to `target` only (no pointer
