@@ -13,3 +13,4 @@ if ($LASTEXITCODE -ne 0) { throw "Speech runtime installation failed" }
 if ($LASTEXITCODE -ne 0) { throw "Parakeet model installation failed" }
 $package = Join-Path $project "Freefall-Terra\brain\python\Lib\site-packages\freefall\audio"
 Copy-Item (Join-Path $PSScriptRoot "..\src\freefall\audio\windows_parakeet.py") $package
+Copy-Item (Join-Path $PSScriptRoot "..\src\freefall\audio\windows_mic.py") $package

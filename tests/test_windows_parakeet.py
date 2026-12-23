@@ -1,4 +1,3 @@
-import asyncio
 import importlib
 import io
 import json
@@ -18,24 +17,23 @@ def speech(monkeypatch, tmp_path):
     return module
 
 
-def test_continuous_listening_signals_onset_before_final_text(speech, monkeypatch):
+def test_continuous_listening_signals_onset_before_final_text(speech):
     out = io.StringIO()
     voice = b"\x00\x20" * 1600
     quiet = b"\x00\x00" * 1600
 
-    async def mic():
+    def mic():
         for _ in range(2):
             for pcm in [voice] * 3 + [quiet] * 5:
-                yield pcm, 16000
+                yield pcm, 16000, True
 
     def transcribe(pcm, rate):
         assert json.loads(out.getvalue().splitlines()[-1]) == {"onset": True}
         assert voice in pcm and rate == 16000
         return "Wait, use a new tab."
 
-    monkeypatch.setattr(speech, "mic_chunks", mic)
-    asyncio.run(speech.stream(SimpleNamespace(device="gpu", transcribe=transcribe), out))
-    assert list(map(json.loads, out.getvalue().splitlines())) == [
+    speech.stream(SimpleNamespace(device="gpu", transcribe=transcribe), out, mic())
+    assert list(map(json.loads, out.getvalue().splitlines())) == [{"ready": True}] + [
         {"onset": True}, {"text": "Wait, use a new tab."},
     ] * 2
 
@@ -86,3 +84,24 @@ def test_gpu_initialization_failure_starts_cpu(speech, monkeypatch):
     rec = speech.Recognizer()
     assert rec.device == "cpu"
     assert seen == ["gpu", "cpu"]
+
+
+def test_playback_and_uncertain_overlap_never_reach_recognizer(speech):
+    out = io.StringIO()
+    voice, quiet = b"\x00\x20" * 480, bytes(960)
+    frames = [None] * 10 + [quiet] * 20 + [voice] * 5 + [None] * 6 + [voice] * 6 + [quiet] * 21
+    speech.stream(None, out, ((p, 16000, False) for p in frames))
+    assert list(map(json.loads, out.getvalue().splitlines())) == [
+        {"ready": False}, {"onset": True}, {"text": ""},
+    ]
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_only_fresh_speech_after_playback_is_accepted(speech, continuous):
+    out = io.StringIO()
+    voice, quiet = b"\x00\x20" * 480, bytes(960)
+    frames = [None, voice, voice, voice] + [quiet] * 20 + [voice] * 6 + [quiet] * 20
+    recognizer = SimpleNamespace(device="gpu", transcribe=lambda pcm, rate: "Fresh command")
+    speech.stream(recognizer, out, ((p, 16000, False) for p in frames), continuous)
+    prefix = [{"ready": False}, {"onset": True}] if continuous else []
+    assert list(map(json.loads, out.getvalue().splitlines())) == prefix + [{"text": "Fresh command"}]

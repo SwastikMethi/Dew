@@ -243,6 +243,7 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     pub(crate) direct_voice: bool,
+    pub(crate) resume_voice: bool,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -280,6 +281,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             direct_voice: false,
+            resume_voice: false,
             stopped: false,
             monitor: None,
             log: Vec::new(),
@@ -436,6 +438,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn stop_voice(&mut self) {
+        self.resume_voice = false;
         self.b.input.stop_voice();
     }
 

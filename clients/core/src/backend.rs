@@ -65,7 +65,8 @@ pub trait Accessibility {
 }
 
 pub enum VoiceEvent {
-    Ready,
+    Ready { echo_cancelled: bool },
+    Reconnect,
     Transcript(String, u64),
     Idle,
 }

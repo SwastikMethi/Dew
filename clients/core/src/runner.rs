@@ -393,6 +393,10 @@ pub fn run_with_frontend(
                 r.error.as_deref().unwrap_or_default()
             ));
         }
+        if c.resume_voice && c.voice_pending() && !c.stopped() {
+            cancel_voice_task(&mut c)?;
+            streamed = 0;
+        }
         let answer = c.said[streamed..].join(" ");
         for (index, s) in c.said.drain(..).enumerate() {
             if index >= streamed && let Some(events) = frontend.as_deref_mut() {
@@ -422,7 +426,7 @@ pub fn run_with_frontend(
         if !interactive || c.stopped() {
             return Ok(());
         }
-        if (streamed == 0 || !answer.is_empty()) && spoken && (talk || frontend.is_some()) && (frontend.is_none() || !failed_action) {
+        if !c.voice_pending() && (streamed == 0 || !answer.is_empty()) && spoken && (talk || frontend.is_some()) && (frontend.is_none() || !failed_action) {
             speak(&mut c, &mut frontend, if answer.is_empty() { "Task finished." } else { &answer })?;
         }
         if talk {
@@ -572,6 +576,31 @@ fn finish_audio<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, au
     }
 }
 
+fn interrupt_enabled(frontend: &mut Frontend<'_>) -> bool {
+    let (check, setting) = std::sync::mpsc::channel();
+    notify(frontend, FrontendEvent::CheckInterrupt(check));
+    setting.try_recv().unwrap_or(false)
+}
+
+fn cancel_voice_task<T: Transport>(c: &mut Client<T>) -> Result<(), String> {
+    c.interrupt_voice_task()?;
+    let start = Instant::now();
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if matches!(c.pump(Duration::from_millis(50))?, Some(BrainEvent::Label(l)) if l.label == "Voice paused") {
+            break;
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            return Err("Stopped because cancellation could not be confirmed".into());
+        }
+    }
+    c.said.clear();
+    Ok(())
+}
+
 fn drive_talk<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
@@ -583,9 +612,8 @@ fn drive_talk<T: Transport>(
     c.finish_prompt()?;
     c.start_voice()?;
     output("Listening during Drive. Speak to interrupt. Press Esc twice to stop.".into());
-    let (check, setting) = std::sync::mpsc::channel();
-    notify(frontend, FrontendEvent::CheckInterrupt(check));
-    let interruptible = setting.try_recv().unwrap_or(false);
+    let interruptible = interrupt_enabled(frontend);
+    let mut protected = false;
     let mut interrupted_request = None;
     let mut ready = false;
     loop {
@@ -602,7 +630,15 @@ fn drive_talk<T: Transport>(
             }
             if ready { pause.activity(c.voice_pending(), frontend); }
             match c.poll_voice()? {
-                Some(VoiceEvent::Ready) => {
+                Some(VoiceEvent::Reconnect) => {
+                    c.stop_voice();
+                    c.start_voice()?;
+                    ready = false;
+                    protected = false;
+                    notify(frontend, FrontendEvent::Preparing);
+                }
+                Some(VoiceEvent::Ready { echo_cancelled }) => {
+                    protected = echo_cancelled;
                     ready = true;
                     listening(frontend, pause);
                 }
@@ -666,21 +702,7 @@ fn drive_talk<T: Transport>(
         }
         if c.voice_pending() {
             output("Speech detected. Pausing Drive.".into());
-            c.interrupt_voice_task()?;
-            let start = Instant::now();
-            loop {
-                c.poll_user()?;
-                if c.stopped() {
-                    return Ok(());
-                }
-                if matches!(c.pump(Duration::from_millis(50))?, Some(BrainEvent::Label(l)) if l.label == "Voice paused") {
-                    break;
-                }
-                if start.elapsed() >= Duration::from_secs(10) {
-                    return Err("Drive stopped because cancellation could not be confirmed".into());
-                }
-            }
-            c.said.clear();
+            cancel_voice_task(c)?;
             interrupted_request = Some(words);
         } else {
             c.release_input();
@@ -688,38 +710,18 @@ fn drive_talk<T: Transport>(
             output(format!("Drive finished in {} ms", start.elapsed().as_millis()));
             if !sentences.is_empty() && (frontend.is_none() || !failed_action) {
                 // Only read-only Guide streams before acknowledgement. Drive waits for success.
-                if !interruptible { c.stop_voice(); }
+                let keep_mic = interruptible && protected;
+                if !keep_mic { c.stop_voice(); }
                 let answer = sentences.join(" ");
                 notify(frontend, FrontendEvent::Reply(answer.clone()));
                 speak(c, frontend, &answer)?;
                 c.finish_prompt()?;
                 if c.stopped() { return Ok(()); }
-                if interruptible {
-                    // Keep echo and buffered speaker tails out of the next command.
-                    // Only a whole-utterance Stop can end the session during overlap.
-                    let tail = Instant::now();
-                    while !c.voice_pending() && tail.elapsed() < Duration::from_millis(350) {
-                        c.finish_prompt()?;
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    if c.voice_pending() {
-                        c.release_input();
-                        notify(frontend, FrontendEvent::Progress("Interrupted".into()));
-                        let start = Instant::now();
-                        while start.elapsed() < Duration::from_secs(6) {
-                            c.finish_prompt()?;
-                            if let Some(VoiceEvent::Transcript(text, _)) = c.poll_voice()? {
-                                if !text.trim().is_empty() && stop_voice(&text) { return Ok(()); }
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        notify(frontend, FrontendEvent::Notice("Speech stopped. Repeat your request when listening.".into()));
-                    }
-                    c.stop_voice();
+                // Leave the final transcript queued for the normal next turn.
+                if !keep_mic {
+                    c.start_voice()?;
+                    ready = false;
                 }
-                c.start_voice()?;
-                ready = false;
             }
         }
     }
@@ -810,7 +812,7 @@ fn voice_turn<T: Transport>(
             drive_talk(c, budget, output, frontend, &mut pause)?;
             None
         } else {
-            listen(c, frontend, &mut pause)?
+            listen(c, frontend, &mut pause, *talk)?
         };
         if !pause.requested { return Ok(words); }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -841,29 +843,46 @@ fn listening(frontend: &mut Frontend<'_>, pause: &mut Pause) {
     }
 }
 
-fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &mut Pause) -> Result<Option<String>, String> {
+fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &mut Pause, talk: bool) -> Result<Option<String>, String> {
     c.finish_prompt()?;
     let words = if frontend.is_some() && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
-        c.start_voice()?;
-        notify(frontend, FrontendEvent::Preparing);
+        if c.resume_voice {
+            listening(frontend, pause);
+        } else {
+            c.start_voice()?;
+            notify(frontend, FrontendEvent::Preparing);
+        }
         let start = Instant::now();
         let heard = loop {
             c.poll_user()?;
             if c.stopped() || pause.poll() { break None; }
             pause.activity(c.voice_pending(), frontend);
             match c.poll_voice()? {
-                Some(VoiceEvent::Ready) => listening(frontend, pause),
+                Some(VoiceEvent::Reconnect) => {
+                    c.stop_voice();
+                    c.start_voice()?;
+                    notify(frontend, FrontendEvent::Preparing);
+                }
+                Some(VoiceEvent::Ready { echo_cancelled }) => {
+                    c.resume_voice = talk && echo_cancelled && interrupt_enabled(frontend);
+                    listening(frontend, pause);
+                }
                 Some(VoiceEvent::Transcript(words, generation)) if words.trim().is_empty() => {
                     c.accept_voice(generation);
                     notify(frontend, FrontendEvent::Notice("Speech unclear. Please repeat.".into()));
                 }
-                Some(VoiceEvent::Transcript(words, _)) => break checked_words(&words)?,
-                Some(VoiceEvent::Idle) => break None,
+                Some(VoiceEvent::Transcript(words, generation)) => {
+                    c.accept_voice(generation);
+                    if !c.voice_pending() || stop_voice(&words) { break checked_words(&words)?; }
+                }
+                // A long reply can leave an old idle marker ahead of the interruption.
+                Some(VoiceEvent::Idle) if !c.voice_pending() && start.elapsed() >= Duration::from_secs(12) => break None,
+                Some(VoiceEvent::Idle) => continue,
                 _ if start.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
                 _ => std::thread::sleep(Duration::from_millis(25)),
             }
         };
-        c.stop_voice();
+        if !c.resume_voice || heard.is_none() { c.stop_voice(); }
         heard
     } else {
         listening(frontend, pause);
