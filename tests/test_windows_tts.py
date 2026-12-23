@@ -47,8 +47,8 @@ def test_cloud_rejects_redirects_and_bad_audio(monkeypatch):
         def __init__(self, host, timeout):
             assert host == "api.openai.com" and timeout == 10
 
-        def request(self, method, path, body, headers):
-            assert method == "POST" and path == "/v1/audio/speech"
+        def request(self, method, url, body, headers):
+            assert method == "POST" and url == "/v1/audio/speech"
             assert headers["Authorization"] == "Bearer dummy"
 
         def getresponse(self):

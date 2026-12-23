@@ -65,7 +65,7 @@ def cloud_pcm(text, key):
     conn = http.client.HTTPSConnection("api.openai.com", timeout=10)
     try:
         body = json.dumps(dict(model="gpt-4o-mini-tts", voice="coral", input=text, response_format="pcm"))
-        conn.request("POST", "/v1/audio/speech", body, {
+        conn.request(method="POST", url="/v1/audio/speech", body=body, headers={
             "Authorization": "Bearer " + key, "Content-Type": "application/json",
         })
         reply = conn.getresponse()
