@@ -583,6 +583,7 @@ class SessionBrain(Brain):
         elif cmd.verb == "open" and s.platform == "windows" and s.mode == "drive" and self._opened and self._last_posted_client_t is not None:
             expected = self._opened.casefold().removesuffix(".exe")
             expected = {
+                "calc": "calculatorapp", "calculator": "calculatorapp",
                 "paint": "mspaint", "microsoft paint": "mspaint",
                 "google chrome": "chrome", "edge": "msedge", "microsoft edge": "msedge",
             }.get(expected, expected)
@@ -591,15 +592,20 @@ class SessionBrain(Brain):
                 def ready(f):
                     return (
                         f.seq > frame.seq and f.meta.get("captured", -1) > posted
-                        and (prior_front == expected or f.jpeg != frame.jpeg)
+                        and ((prior_front or "").casefold() == expected or f.jpeg != frame.jpeg)
                         and (s.state.get("frontmost_app") or "").casefold() == expected
                     )
 
                 self._refused_turn = True
                 self.interrupt("app launched")
                 if await s.ring.wait_for(ready, 5, poll=0.05):
+                    # The final done check must use the same verified process as the launch check.
+                    self._opened = s.state["frontmost_app"]
                     self.feedback.append("The requested app is in front. Continue from the fresh screenshot.")
                 else:
+                    if hasattr(s, "trace_bar"):
+                        s.trace_bar("focus_failed", cmd_id=cmd_id, line=cmd.raw,
+                                    frontmost_app=s.state.get("frontmost_app"), reason="foreground mismatch or timeout")
                     self.killswitch.trigger("opened app did not reach the foreground")
         elif cmd.verb == "note":
             await s.publish_tasks()
