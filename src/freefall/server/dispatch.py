@@ -543,6 +543,10 @@ class SessionBrain(Brain):
                 with suppress(Exception):
                     await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
         timing.extra["cmd_id"] = s.cmd_id
+        if hasattr(s, "trace_bar"):
+            s.trace_bar("command_result", cmd_id=s.cmd_id, line=cmd.raw,
+                        frontmost_app=s.state.get("frontmost_app"), error=timing.extra.get("error"),
+                        verdict=timing.extra.get("verdict"))
         await self.report(timing)
         if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
             # The repeat guard skipped it, or a stop landed while it was gated

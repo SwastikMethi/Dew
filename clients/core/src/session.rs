@@ -242,6 +242,7 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    pub(crate) bar: bool,
     pub(crate) direct_voice: bool,
     pub(crate) resume_voice: bool,
     stopped: bool,
@@ -280,6 +281,7 @@ impl<T: Transport> Client<T> {
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            bar: false,
             direct_voice: false,
             resume_voice: false,
             stopped: false,
@@ -470,7 +472,21 @@ impl<T: Transport> Client<T> {
         }))
     }
 
+    pub(crate) fn trace(&mut self, event: &str, text: &str) {
+        if self.bar {
+            let _ = self.send(ev::TERRA_TRACE, &json!({"event":event, "text":text}));
+        }
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.send_request(text, false)
+    }
+
+    pub(crate) fn send_request(&mut self, text: &str, voice: bool) -> Result<(), String> {
+        if self.bar {
+            return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": self.direct_voice,
+                "source": if voice { "voice" } else { "typed" }}));
+        }
         if self.direct_voice {
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": true}));
         }
