@@ -21,6 +21,106 @@ use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
+#[test]
+fn spoken_close_posts_one_chord_only_if_the_foreground_stays_the_same() {
+    use crate::backend::Input;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CloseInput {
+        reads: Cell<usize>,
+        change_focus: bool,
+        posts: Rc<Cell<usize>>,
+    }
+
+    impl Input for CloseInput {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        fn focused_window(&self) -> Option<usize> {
+            let n = self.reads.get();
+            self.reads.set(n + 1);
+            Some(if self.change_focus && n >= 2 { 2 } else { 1 })
+        }
+
+        fn post(&mut self, events: &[plan::PlannedEvent], mode: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            assert_eq!(mode, Mode::Drive);
+            assert_eq!(events.len(), 4);
+            assert!(events.iter().any(|event| matches!(event, plan::PlannedEvent::KeyDown { key } if key == "f4")));
+            self.posts.set(self.posts.get() + 1);
+            Ok("fake")
+        }
+    }
+
+    for change_focus in [false, true] {
+        let (transport, _brain) = crate::transport::mem_pair();
+        let (mut backends, _) = crate::fakes::backends(None);
+        let posts = Rc::new(Cell::new(0));
+        backends.input = Box::new(CloseInput { reads: Cell::new(0), change_focus, posts: posts.clone() });
+        let mut cfg = ClientConfig::new("freefall-windows/0.3");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        cfg.owner_token = Some("test".into());
+        let mut client = Client::new(cfg, transport, backends);
+        assert!(client.close_current_window().is_err());
+        client.direct_voice = true;
+        assert_eq!(client.close_current_window().is_ok(), !change_focus);
+        assert_eq!(posts.get(), usize::from(!change_focus));
+    }
+}
+
+#[test]
+fn speech_blocks_late_commands_and_drains_the_queue() {
+    use crate::backend::Input;
+    use crate::transport::mem_pair;
+
+    struct HeardSpeech;
+    impl Input for HeardSpeech {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn voice_onset(&self) -> u64 {
+            1
+        }
+        fn post(&mut self, _: &[plan::PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            panic!("input must not run after speech onset");
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec!["left".into()])
+        }
+    }
+
+    let (transport, mut brain) = mem_pair();
+    let (mut backends, _) = crate::fakes::backends(None);
+    backends.input = Box::new(HeardSpeech);
+    let mut client = Client::new(ClientConfig::new("test"), transport, backends);
+    client.cfg.mode = Mode::Drive;
+    client.cfg.drive_consent = true;
+    client.direct_voice = true;
+    client.frames.push_back((
+        1,
+        Mapping { region: [0.0, 0.0, 100.0, 100.0], frame: [100, 100] },
+        Some(42),
+    ));
+    let stale: WireCommand = serde_json::from_value(
+        json!({"cmd_id":"stale","line":"click 50 50","frame_seq":1,"mode":"drive"}),
+    ).unwrap();
+    assert!(client.run(&stale).unwrap_err().contains("foreground changed"));
+    let command: WireCommand = serde_json::from_value(json!({"cmd_id":"old","line":"key Return"})).unwrap();
+    client.queue.push_back(command.clone());
+    client.run_queue().unwrap();
+    assert_eq!(client.queue.len(), 1);
+    client.interrupt_voice_task().unwrap();
+    let Some(Incoming::Text(nack)) = brain.recv(Duration::ZERO).unwrap() else {
+        panic!("missing cancellation");
+    };
+    assert!(nack.contains("computer.input.nack") && nack.contains("old") && nack.contains("left"));
+    client.queue.push_back(command);
+    client.run_queue().unwrap();
+    assert_eq!(client.queue.len(), 1);
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.2".
@@ -127,11 +227,12 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
-    frames: VecDeque<(u32, Mapping)>,
+    frames: VecDeque<(u32, Mapping, Option<usize>)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
+    active_window: Option<(TargetBinding, isize)>,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -139,6 +240,7 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    pub(crate) direct_voice: bool,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -147,6 +249,7 @@ pub struct Client<T: Transport> {
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
+    pub(crate) routine: Option<Value>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -169,14 +272,17 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
+            active_window: None,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            direct_voice: false,
             stopped: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
+            routine: None,
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
@@ -201,6 +307,21 @@ impl<T: Transport> Client<T> {
         self.cfg.scope.binding()
     }
 
+    fn desktop_drive(&self) -> bool {
+        self.cfg.platform.as_deref() == Some("windows")
+            && self.cfg.mode == Mode::Drive
+            && self.cfg.drive_consent
+            && self.cfg.owner_token.is_some()
+            && self.binding().is_none()
+    }
+
+    fn element_target(&self) -> Option<TargetBinding> {
+        self.binding().or_else(|| {
+            let active = self.active_window?;
+            (self.desktop_drive() && self.b.ax.foreground() == Some(active)).then_some(active.0)
+        })
+    }
+
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];
@@ -212,7 +333,7 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
+        if target_app.is_some() || self.desktop_drive() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
         // The brain uses the first display until the frame metadata arrives.
@@ -222,6 +343,9 @@ impl<T: Transport> Client<T> {
             && let Some(index) = displays.iter().position(|d| d.id == display)
         {
             displays[..=index].rotate_right(1);
+        }
+        if self.routines_enabled() {
+            capabilities.push("routines".into());
         }
         let mut create = SessionCreate {
             client: self.cfg.client_name.clone(),
@@ -285,8 +409,88 @@ impl<T: Transport> Client<T> {
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
+    pub(crate) fn routines_enabled(&self) -> bool {
+        cfg!(windows)
+            && self.cfg.owner_token.is_some()
+            && self.cfg.mode == Mode::Background
+            && self.binding().is_some()
+            && std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1")
+    }
+
+    pub(crate) fn set_routines(&mut self, rows: &[Value]) -> Result<(), String> {
+        self.send(ev::ROUTINES_SET, &json!({ "routines": rows }))
+    }
+
+    pub(crate) fn dictate(&self) -> Result<String, String> {
+        self.b.input.dictate()
+    }
+
+    pub(crate) fn speak(&self, text: &str) -> Result<(), String> {
+        self.b.input.speak(text)
+    }
+
+    pub(crate) fn start_voice(&mut self) -> Result<(), String> {
+        self.b.input.start_voice()
+    }
+
+    pub(crate) fn stop_voice(&mut self) {
+        self.b.input.stop_voice();
+    }
+
+    pub(crate) fn voice_pending(&self) -> bool {
+        self.b.input.voice_onset() != 0
+    }
+
+    pub(crate) fn poll_voice(&self) -> Result<Option<crate::backend::VoiceEvent>, String> {
+        self.b.input.poll_voice()
+    }
+
+    pub(crate) fn accept_voice(&mut self, generation: u64) {
+        self.b.input.accept_voice(generation);
+    }
+
+    pub(crate) fn interrupt_voice_task(&mut self) -> Result<(), String> {
+        let nack = InputNack {
+            scope: NackScope::Voice,
+            cmd_ids: self.queue.drain(..).map(|c| c.cmd_id).collect(),
+            released: self.release_input(),
+        };
+        self.wake = None;
+        self.send(ev::INPUT_NACK, &nack)
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.direct_voice {
+            return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": true}));
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub(crate) fn close_current_window(&mut self) -> Result<(), String> {
+        if !self.direct_voice || !self.desktop_drive() {
+            return Err("This shortcut requires Windows desktop Drive /talk.".into());
+        }
+        let target = self.b.input.focused_window().ok_or("No active window.")?;
+        if !self.capture_once()? {
+            return Err("The screen could not be verified.".into());
+        }
+        self.poll_user()?;
+        if self.stopped || self.voice_pending() {
+            return Err("The request was interrupted.".into());
+        }
+        if self.b.input.focused_window() != Some(target) || !self.b.input.held().is_empty() {
+            return Err("The active window changed or an input is held.".into());
+        }
+        self.run(&WireCommand {
+            cmd_id: String::new(),
+            line: "press alt+f4".into(),
+            seq: None,
+            frame_seq: Some(self.seq),
+            mode: Some(Mode::Drive),
+            target: None,
+            element: None,
+        })?;
+        Ok(())
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -310,8 +514,10 @@ impl<T: Transport> Client<T> {
         };
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
+        let focus = self.b.input.focused_window();
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
+        let focus = focus.filter(|_| focus == self.b.input.focused_window());
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -341,19 +547,60 @@ impl<T: Transport> Client<T> {
                 region: plan.region,
                 frame: size,
             },
+            focus,
         ));
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
+        } else if self.cfg.mode == Mode::Drive
+            && self.cfg.drive_consent
+            && self.cfg.owner_token.is_some()
+            && let Some((pointer, frontmost_app)) = self.b.input.drive_state()
+        {
+            let state = ClientState {
+                held: self.b.input.held(),
+                frontmost_app,
+                pointer,
+                drive_consent: Some(true),
+            };
+            self.send(ev::CLIENT_STATE, &state)?;
+            if self.desktop_drive() {
+                let active = self.b.ax.foreground();
+                if self.active_window != active {
+                    self.tables.clear();
+                    self.last_table = None;
+                    self.active_window = active;
+                }
+                if let Some((target, _)) = active {
+                    self.send_table(target, seq, plan.region, size)?;
+                } else {
+                    self.publish_table(seq, size, Vec::new(), false)?;
+                }
+            }
         }
         Ok(true)
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let tree = self.b.ax.tree(target, region, size);
+        if self.desktop_drive() && (tree.is_err() || self.element_target() != Some(target)) {
+            self.tables.clear();
+            self.last_table = None;
+            return self.publish_table(seq, size, Vec::new(), false);
+        }
+        let (elements, truncated) = privacy::element_table(&tree?, target, size);
+        self.publish_table(seq, size, elements, truncated)
+    }
+
+    fn publish_table(
+        &mut self,
+        seq: u32,
+        size: [u32; 2],
+        elements: Vec<AxElement>,
+        truncated: bool,
+    ) -> Result<(), String> {
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
@@ -411,7 +658,7 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
-                if matches!(l.label.as_str(), "Paused" | "Listening") {
+                if matches!(l.label.as_str(), "Paused" | "Voice paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
@@ -427,7 +674,24 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped || self.direct_voice {
+                    false
+                } else if self.cfg.owner_token.is_some()
+                    && self.cfg.platform.as_deref() == Some("windows")
+                    && ((self.cfg.drive_consent && self.cfg.mode == Mode::Drive)
+                        || (self.cfg.mode == Mode::Background && self.binding().is_some()))
+                {
+                    self.release_input();
+                    let target = match &self.cfg.scope {
+                        CaptureScope::Private { name, .. } => name.as_str(),
+                        CaptureScope::FullScreen { .. } => "desktop",
+                    };
+                    let yes = self.b.input.confirm(&format!("{target}: {}", r.summary));
+                    self.finish_prompt()?;
+                    yes && !self.stopped
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -439,7 +703,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m, _)| *m)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
@@ -460,6 +724,9 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::TaskUpdated(task) if task.state == "done" && self.routines_enabled() => {
+                self.routine.clone_from(&task.routine);
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -468,10 +735,11 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        let mut refresh = false;
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
-            if self.poll_user()? != Decision::Ignore {
+            if self.poll_user()? != Decision::Ignore || self.voice_pending() {
                 break;
             }
             if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
@@ -484,10 +752,17 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            refresh |= result.ok && lines::parse(&c.line).is_ok_and(|line| line.posts_input());
             self.finished.push(result);
             self.queue.pop_front();
         }
-        self.send_results()
+        self.send_results()?;
+        if self.direct_voice && self.cfg.mode == Mode::Drive && refresh && !self.voice_pending()
+            && !self.capture_once()?
+        {
+            return Err("Drive stopped because capture failed".into());
+        }
+        Ok(())
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -524,6 +799,49 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if self.cfg.mode == Mode::Guide
+            && self.cfg.platform.as_deref() == Some("windows")
+            && self.cfg.owner_token.is_some()
+            && self.binding().is_some()
+            && matches!(
+                c.line.split_whitespace().next(),
+                Some("point" | "circle" | "arrow" | "highlight" | "clear" | "ink")
+            )
+        {
+            let target = self.binding().ok_or("no_target_app")?;
+            let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+            let mapping = self
+                .frames
+                .iter()
+                .find(|(n, _, _)| *n == seq)
+                .map(|(_, m, _)| *m)
+                .ok_or("no_frame_mapping")?;
+            self.b.ax.tree(target, mapping.region, mapping.frame)?;
+            // The brain resolves "point #N" against its element table and supplies the frame point.
+            let resolved;
+            let line = if c.line.starts_with("point #")
+                && let Some(p) = &c.target
+            {
+                let label = c
+                    .line
+                    .split_once('#')
+                    .and_then(|(_, rest)| rest.split_once(' '))
+                    .map_or("", |(_, text)| text);
+                resolved = format!("point {} {} {}", p.x, p.y, label);
+                &resolved
+            } else {
+                &c.line
+            };
+            if let Some(label) = self.b.ax.guide(line, &mapping, target)?
+                && !self
+                    .said
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&label.to_lowercase()))
+            {
+                self.said.push(label);
+            }
+            return Ok(json!({"via": "guide"}));
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -545,13 +863,14 @@ impl<T: Transport> Client<T> {
             return self.open(target);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
+        let (_, mapping, focus) = self.frames.iter().find(|(s, _, _)| *s == seq)
             .ok_or("no_frame_mapping")?;
-        let events = plan::plan(&line, &mapping)?;
+        if self.direct_voice && self.cfg.mode == Mode::Drive
+            && (focus.is_none() || *focus != self.b.input.focused_window())
+        {
+            return Err("off_target_window: foreground changed since the frame".into());
+        }
+        let events = plan::plan(&line, mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -611,6 +930,20 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    // Prompt input belongs to the UI. Preserve Esc twice and hook failure.
+    pub fn finish_prompt(&mut self) -> Result<(), String> {
+        if let Some(monitor) = &mut self.monitor {
+            for e in monitor() {
+                if matches!(e.kind, safety::UserEventKind::KeyDown { escape: true })
+                    && self.on_user_event(e)? == Decision::KillAll
+                {
+                    return Err("Stopped during prompt".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -630,23 +963,36 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
+    /// that app. Only across-app Drive can launch through the OS.
     fn open(&self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
         {
+            if self.b.input.preview_link(name)? {
+                if self.cfg.mode == Mode::DryRun {
+                    return Ok(json!({ "via": "dry-run", "planned": ["open"], "open": "url" }));
+                }
+                return Err("off_target_app: Windows cannot guarantee opening this link in the bound window without switching focus. Use desktop Drive.".into());
+            }
             return Err("off_target_app".into());
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
+        if self.cfg.mode == Mode::Drive && self.cfg.drive_consent && self.binding().is_none() {
+            let kind = self.b.input.open(name)?;
+            let mut result = json!({"via": "system", "open": kind});
+            if kind == "app" {
+                result["opened_app"] = json!(name);
+            }
+            return Ok(result);
+        }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        let target = self.element_target().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -658,7 +1004,7 @@ impl<T: Transport> Client<T> {
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        let m = self.frames.back().map(|(_, m, _)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
@@ -711,6 +1057,9 @@ impl<T: Transport> Client<T> {
                 AxAction::Insert(_) => "insert",
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
+        }
+        if self.element_target() != Some(target) {
+            return Err("stale_target".into());
         }
         let via = self.b.ax.act(target, &current, &action)?;
         Ok(json!({ "via": via, "element": read_back }))

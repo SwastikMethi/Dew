@@ -243,6 +243,7 @@ pub enum NackScope {
     UserInput,
     Escape,
     Permission,
+    Voice,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -267,7 +268,7 @@ pub struct Point {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
-    /// The target's name when it is frontmost, else null: never another app's name.
+    /// Private reports only its target. Authorized desktop Drive can report the active app.
     pub frontmost_app: Option<String>,
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -425,6 +426,8 @@ pub struct AxQuery {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<Value>,
     pub task_id: Value,
     pub state: String,
     pub title: String,

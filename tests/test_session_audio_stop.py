@@ -13,7 +13,7 @@ from freefall.server.session import HEADER, Session
 from test_server import frame
 
 
-@pytest.mark.parametrize("scope", ["escape", "user-input"])
+@pytest.mark.parametrize("scope", ["escape", "user-input", "voice"])
 def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch, scope):
     async def run():
         planning = asyncio.Event()
@@ -21,6 +21,7 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
         cleaning_up = asyncio.Event()
         settled = asyncio.Event()
         commands = []
+        events = []
 
         class Planner(FakeProvider):
             async def stream(self, *args, **kwargs):
@@ -39,6 +40,7 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
 
         async def send(raw):
             event = json.loads(raw)
+            events.append(event)
             if event["type"] == "computer.commands":
                 commands.extend(c["line"] for c in event["data"]["cmds"])
                 settled.set()
@@ -61,6 +63,11 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
             assert session.job.done() and session.transcription.done()
             assert session.describe(session.tasks.get(task["task_id"]))["state"] == "stopped"
             assert not session.pending and not session.turn_busy()
+            if scope == "voice":
+                assert events[-2]["data"]["state"] == "stopped"
+                assert events[-1]["data"]["label"] == "Voice paused"
+                await session.receive(json.dumps({"type": "computer.input.nack", "data": nack}))
+                assert events[-2]["data"]["label"] == events[-1]["data"]["label"] == "Voice paused"
         finally:
             settled.set()
             await session.close()

@@ -61,7 +61,11 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    use freefall_client_core::consent;
+    if cfg!(windows) && args == ["--settings"] {
+        return runner::exit_code(consent::drive_settings());
+    }
+    let a = match runner::parse_for_client(&args, cfg!(windows) && consent::drive_allowed()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");

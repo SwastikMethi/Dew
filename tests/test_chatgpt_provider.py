@@ -31,9 +31,7 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
-# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
-# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="tests Unix executable ownership and modes")
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +40,7 @@ def _ignore_real_codex_install(monkeypatch):
     /opt/homebrew/bin) out of the search, or a machine that has Codex
     installed finds it and tests that expect "not found" fail."""
     real = chatgpt._candidate_dirs
+    monkeypatch.setattr(chatgpt, "_windows_codex", lambda: None)
     monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [d for d in real(home) if d.startswith(str(home))])
 
 
@@ -51,7 +50,7 @@ def codex(tmp_path, monkeypatch):
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
     if sys.platform == "win32":
-        pytest.skip("no Codex is trusted on Windows yet")
+        pytest.skip("the stub is a Unix executable script")
     exe = tmp_path / "bin" / "codex"
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -118,8 +117,26 @@ def unexpected_status(_):
     pytest.fail("doctor must not probe Codex login status")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows package discovery")
+def test_windows_codex_uses_only_the_packaged_exe(tmp_path, monkeypatch):
+    planted = make_exe(tmp_path / "bin/codex.exe")
+    env = {"PATH": str(planted.parent), "USERPROFILE": str(tmp_path), "OPENAI_API_KEY": "secret"}
+    assert chatgpt.find_codex(env=env) is None
+    packaged = str(tmp_path / "WindowsApps/OpenAI.Codex/app/resources/codex.exe")
+    monkeypatch.setattr(chatgpt, "_windows_codex", lambda: packaged)
+    assert chatgpt.find_codex(env=env) == packaged
+    assert chatgpt.find_codex(Config(codex_bin=str(planted)), env=env) is None
+    assert chatgpt.find_codex(env={**env, "FREEFALL_CODEX_BIN": str(planted)}) is None
+    assert chatgpt.child_env(packaged, env) == {"USERPROFILE": str(tmp_path), "PATH": str(Path(packaged).parent)}
+    cfg = Config(provider="chatgpt:gpt-6.1-terra")
+    monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+    assert chatgpt_plan_check(cfg, status=lambda _: "chatgpt")[1] is None
+    assert "codex login" in chatgpt_plan_check(cfg, status=lambda _: "api-key")[1]
+
+
+@posix_only
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """An unsupported platform without getuid must fail closed."""
     exe = make_exe(tmp_path / "bin/codex")
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -272,7 +289,7 @@ def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
     if provider == "fake:demo":
         assert fix is None
     else:
-        assert fix == chatgpt.INSTALL_HINT and "Install it yourself" in fix and "never" not in fix
+        assert fix == chatgpt.INSTALL_HINT and "Install" in fix and "never" not in fix
 
 
 def test_chatgpt_needs_no_api_key_and_no_model():

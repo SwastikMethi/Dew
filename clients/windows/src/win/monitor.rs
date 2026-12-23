@@ -32,6 +32,12 @@ fn now() -> f64 {
 /// tagged input), counted on the hook thread. Drive mode reads it between
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
+static ESCAPES: AtomicU64 = AtomicU64::new(0);
+
+pub fn escapes() -> u64 {
+    ESCAPES.load(Ordering::SeqCst)
+}
+
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
 
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
@@ -47,6 +53,12 @@ fn forward(e: Option<UserEvent>) {
     if let Some(e) = &e
         && hooks::counts_as_user_input(e)
     {
+        if matches!(
+            e.kind,
+            freefall_client_core::safety::UserEventKind::KeyDown { escape: true }
+        ) {
+            ESCAPES.fetch_add(1, Ordering::SeqCst);
+        }
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())

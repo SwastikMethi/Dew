@@ -6,7 +6,8 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
+freefall-windows --settings
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -26,6 +27,68 @@ matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
+
+### ChatGPT subscription
+
+This checkout uses the Codex CLI bundled with the OpenAI desktop app from
+the Microsoft Store (installed on the system drive). Sign in with ChatGPT
+in that app. Freefall checks the registered package under WindowsApps and
+ignores npm launchers and PATH. An explicit `FREEFALL_CODEX_BIN` must match
+the packaged executable. No API key is required.
+
+With a Windows build that includes this checkout's Python backend, close
+any older Freefall brain, open a blank Notepad window and run in PowerShell:
+
+```powershell
+$env:FREEFALL_PROVIDER = "chatgpt:gpt-6.1-terra"
+$env:FREEFALL_DECIDER = "local"
+$env:FREEFALL_WINDOWS_PROMPT = "1"
+freefall-windows --private notepad --text "Type Hello"
+```
+
+This previews the action. Add `--mode background` to allow input in the
+selected app. Both modes send the task and selected window images to OpenAI
+through Codex. Model access depends on the signed-in workspace.
+
+The verified Windows client asks before sensitive actions in private
+Background and Drive sessions. No or a 55-second timeout blocks the action.
+The terminal uses the same client for every request. In Drive, use
+`open youtube.com` for a website. A bare name like `open youtube` asks
+for an installed app. Background cannot launch a link without risking
+a focus change. Use Drive for switching apps or opening sites.
+
+Guide answers about the selected app without posting input. Keep it visible
+for temporary points, circles, arrows and highlights. The cues disappear
+after five seconds or when you press a key. Type a follow-up
+to continue in the same session, `/history` to review this session's requests,
+or Enter to finish. Freefall pauses capture at this prompt. Use `/voice`
+for a single spoken request.
+Use `/talk` at the initial task prompt for spoken follow-ups. The Terra portable
+build uses local Parakeet v3 for both commands. It tries CUDA first and switches
+to CPU automatically on failure. Other builds use Windows desktop recognition.
+Only text and normal screen context
+go to the selected planner. The microphone closes before the answer plays.
+Wait for Listening before speaking. In Terra portable Drive, `/talk` listens
+while actions run. Say “Wait, use a new tab” to stop the current task and
+provide a correction. An unclear interruption asks you to repeat. The microphone
+pauses during spoken replies to prevent playback from becoming an instruction.
+Only completed transcripts go to Terra. In Drive `/talk`, say “Close the
+current window” by itself to send Alt+F4 directly. Windows can still ask you to
+save unsaved work. Drive and Background can act immediately.
+Actions that still require approval are declined without a popup. Say “stop listening”,
+press Esc during listening or playback, or stay silent for 12 seconds to end.
+Terra portable Drive has no overall task deadline. Individual requests can still
+time out. Press Esc twice to stop an active task. Longer runs can use more quota.
+Use `/speak` to read the last
+reply aloud. These commands do not start Live mode. For eligible Background
+tasks, `/save NAME` stores the steps and request in
+`~/.freefall/windows-routines.json`. Use `run NAME` in the same app.
+
+For the portable build alongside this checkout, run `scripts/setup_windows_parakeet.ps1`
+once. It places dependencies in `Freefall-Terra/voice-runtime` and verified weights
+in `voice-models/parakeet-v3`. Check `%USERPROFILE%\.freefall\voice.log` for
+`device=gpu` or `fallback=cpu`. To roll back this deployment, close Freefall
+and restore `bin/pre-parakeet.exe` over `bin/freefall-windows.exe`.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
@@ -67,11 +130,14 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+In the Terra terminal choose S for Settings, type ON and choose D for Drive.
+Use OFF to revoke access. The client exposes the same setting via
+`freefall-windows --settings`. Drive needs a verified bundled brain and a
+real task. It shares the primary display, foreground executable name and
+pointer. Close sensitive windows first. Double Esc stops input. A privileged
+window may block hooks. Drive can focus running apps, open Start menu
+shortcuts, common folders and validated web or mail links. Drive reads controls only from the foreground window. Private sessions
+remain scoped to the bound app.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

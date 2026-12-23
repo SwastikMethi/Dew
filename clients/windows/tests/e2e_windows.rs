@@ -426,3 +426,43 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     );
     assert!(b.input.held().is_empty(), "nothing went down");
 }
+
+#[test]
+fn guide_cues_keep_focus_and_skip_passwords() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::Mapping;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+    win::init().unwrap();
+    let fx = fixture();
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(fx.pid, target.pid);
+    let mut b = win::backends(Some(target), false).unwrap();
+    let m = Mapping {
+        region: [120., 120., 440., 200.],
+        frame: [440, 200],
+    };
+    b.ax.tree(target, m.region, m.frame).unwrap();
+    let state = || {
+        let mut cursor = POINT::default();
+        // SAFETY: read-only cursor and foreground checks.
+        unsafe {
+            GetCursorPos(&mut cursor).unwrap();
+            (cursor, GetForegroundWindow())
+        }
+    };
+    let before = state();
+    assert!(b.ax.guide("circle 155 70 8", &m, target).is_err());
+    for line in [
+        "point 155 125 \"Button\"",
+        "circle 155 125 10",
+        "highlight 105 112 120 25",
+        "arrow 130 120 160 130",
+        "clear",
+    ] {
+        b.ax.guide(line, &m, target).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(state(), before);
+    }
+}

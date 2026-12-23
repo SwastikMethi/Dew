@@ -508,6 +508,7 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
+        prior_front = s.state.get("frontmost_app")
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)
             if assessment:
@@ -560,7 +561,12 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if s.platform == "windows" and s.mode == "drive" and error == "off_target_window: foreground changed since the frame" and self._recoveries < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append("Foreground changed before input. Recheck the new screenshot and the intended app before acting.")
+                if not await s.ring.wait_for(lambda f: f.seq > frame.seq and f.jpeg != frame.jpeg, 5):
+                    self.killswitch.trigger("no fresh frame after foreground changed")
+            elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
@@ -570,6 +576,27 @@ class SessionBrain(Brain):
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
                 self.killswitch.trigger("command failed or denied")
+        elif cmd.verb == "open" and s.platform == "windows" and s.mode == "drive" and self._opened and self._last_posted_client_t is not None:
+            expected = self._opened.casefold().removesuffix(".exe")
+            expected = {
+                "paint": "mspaint", "microsoft paint": "mspaint",
+                "google chrome": "chrome", "edge": "msedge", "microsoft edge": "msedge",
+            }.get(expected, expected)
+            if expected not in {"desktop", "downloads", "documents", "pictures", "music", "videos"}:
+                posted = self._last_posted_client_t
+                def ready(f):
+                    return (
+                        f.seq > frame.seq and f.meta.get("captured", -1) > posted
+                        and (prior_front == expected or f.jpeg != frame.jpeg)
+                        and (s.state.get("frontmost_app") or "").casefold() == expected
+                    )
+
+                self._refused_turn = True
+                self.interrupt("app launched")
+                if await s.ring.wait_for(ready, 5, poll=0.05):
+                    self.feedback.append("The requested app is in front. Continue from the fresh screenshot.")
+                else:
+                    self.killswitch.trigger("opened app did not reach the foreground")
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:

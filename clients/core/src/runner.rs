@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, VoiceEvent};
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
@@ -36,6 +36,10 @@ pub struct Args {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_for_client(args, false)
+}
+
+pub fn parse_for_client(args: &[String], allow_drive: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -60,16 +64,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.mode == Mode::Drive && (!allow_drive || a.fake || a.yes || a.text.is_none()) {
+        return Err("Drive requires Allow Drive in Windows settings and a real task without --yes".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -215,6 +211,25 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if !a.fake
+        && a.text.is_some()
+        && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1")
+        && hooks.owner_token.is_none()
+    {
+        return Err("Terra requires the verified bundled brain. Close any other Freefall session.".into());
+    }
+    if a.mode == Mode::Drive {
+        if !cfg!(windows)
+            || hooks.owner_token.is_none()
+            || hooks.consent.is_none()
+            || a.fake
+            || a.yes
+            || !consent::drive_allowed()
+        {
+            return Err("Drive requires saved permission and the verified bundled brain".into());
+        }
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -258,6 +273,28 @@ pub fn run_with_output(
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
+        if a.mode == Mode::Drive {
+            c.finish_prompt()?;
+        }
+    }
+    let interactive = cfg!(windows) && !a.fake && verified && std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1");
+    let mut request = text.clone();
+    let talk = interactive && text == "/talk";
+    if talk && a.mode == Mode::Drive && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
+        return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output);
+    }
+    let mut voice = talk || (interactive && text == "/voice");
+    if talk {
+        output("Windows listens locally between replies. Transcripts and screen context go to the selected planner. Say stop listening, press Esc, or stay silent to finish.".into());
+        c.finish_prompt()?;
+        let Some(words) = conversation_turn(&mut c, None)? else {
+            return Ok(());
+        };
+        request = words;
+    } else if interactive && text == "/voice" {
+        let Some(words) = voice_request(&c)? else { return Ok(()) };
+        request = words;
+        c.finish_prompt()?;
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -266,41 +303,316 @@ pub fn run_with_output(
     if !sent {
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
+        if a.mode == Mode::Drive {
+            return Err("Drive stopped because capture failed".into());
+        }
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
-    let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
+    let mut history = Vec::new();
+    let mut routines = Vec::new();
+    if c.routines_enabled()
+        && let Some(app) = &a.private
+    {
+        routines = crate::routines::load(app)?;
+        c.set_routines(&routines)?;
+        if !routines.is_empty() {
+            output(format!(
+                "Saved routines (run NAME): {}",
+                crate::routines::names(&routines)
+            ));
+        }
     }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    loop {
+        c.routine = None;
+        c.direct_voice = voice && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
+        c.send_text(&request)?;
+        voice = talk;
+        let start = Instant::now();
+        let outcome = wait_for_task(&mut c, None, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
+        // Exit: let go of anything the agent still holds (the Drop does it too,
+        // for error paths; this one reports what was released).
+        let released = c.release_input();
+        for r in c.results.drain(..) {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        let answer = c.said.join(" ");
+        for s in c.said.drain(..) {
+            output(format!("say: {s}"));
+        }
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+        }
+        if !released.is_empty() {
+            output(format!("released: {}", released.join(", ")));
+        }
+        // Windows Background input refusals, one hint per command (public #900).
+        for hint in c.refusal_hints() {
+            output(hint);
+        }
+        // The rest of the session log: capture refusals, brain errors,
+        // confirmations and release failures (public #907, #806).
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        if talk && outcome.is_err() && !c.stopped() && !answer.is_empty() {
+            c.speak(&answer)?;
+        }
+        outcome?;
+        if !interactive || c.stopped() {
+            return Ok(());
+        }
+        if talk {
+            let Some(words) = conversation_turn(&mut c, Some(&answer))? else {
+                return Ok(());
+            };
+            request = words;
+        } else {
+            history.push(request);
+            if c.routine.is_some() {
+                output("Use /save NAME to store this task and its steps locally for this app.".into());
+            }
+            loop {
+                let Some(line) =
+                    consent::ask_terminal("Follow-up, /voice, /speak, /history, or Enter to finish (capture paused): ")
+                else {
+                    return Ok(());
+                };
+                match line.trim() {
+                    "" => return Ok(()),
+                    "/voice" => match voice_request(&c) {
+                        Ok(Some(words)) => {
+                            voice = true;
+                            request = words;
+                            break;
+                        }
+                        Ok(None) => continue,
+                        Err(e) => output(e),
+                    },
+                    "/speak" => {
+                        if answer.is_empty() {
+                            output("No spoken answer".into());
+                        } else if let Err(e) = c.speak(&answer) {
+                            output(e);
+                        }
+                    }
+                    command if command.starts_with("/save ") => {
+                        if let (Some(plan), Some(app)) = (&c.routine, &a.private) {
+                            match crate::routines::save(app, command[6..].trim(), plan, &mut routines) {
+                                Ok(()) => {
+                                    c.set_routines(&routines)?;
+                                    output(format!("Saved routines: {}", crate::routines::names(&routines)));
+                                }
+                                Err(e) => output(e),
+                            }
+                        } else {
+                            output("No replayable steps for this task".into());
+                        }
+                    }
+                    "/history" => {
+                        for (i, item) in history.iter().enumerate() {
+                            output(format!("{}  {}", i + 1, item));
+                        }
+                    }
+                    task => {
+                        request = task.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        if a.mode == Mode::Drive && !consent::drive_allowed() {
+            return Err("Drive permission revoked".into());
+        }
+        c.finish_prompt()?;
+        if !c.capture_once()? {
+            return Err("Follow-up stopped because capture failed".into());
+        }
     }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+}
+
+fn drive_talk<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    c.direct_voice = true;
+    c.finish_prompt()?;
+    c.start_voice()?;
+    output("Listening during Drive. Speak to interrupt. Press Esc twice to stop.".into());
+    let mut interrupted_request = None;
+    loop {
+        let wait = Instant::now();
+        let (words, generation) = loop {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(());
+            }
+            match c.poll_voice()? {
+                Some(VoiceEvent::Transcript(words, generation)) if !words.trim().is_empty() => {
+                    break (words, generation);
+                }
+                Some(VoiceEvent::Transcript(_, _)) => output("Speech unclear. Please repeat.".into()),
+                Some(VoiceEvent::Idle)
+                    if interrupted_request.is_none() && !c.voice_pending()
+                        && wait.elapsed() >= Duration::from_secs(12) => return Ok(()),
+                _ if wait.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        if stop_voice(&words) {
+            return Ok(());
+        }
+        if !consent::drive_allowed() {
+            return Err("Drive permission revoked".into());
+        }
+        c.accept_voice(generation);
+        if c.voice_pending() {
+            continue;
+        }
+        if close_window_request(&words) {
+            match c.close_current_window() {
+                Ok(()) => output("Sent Alt+F4 to the current window.".into()),
+                Err(reason) => output(format!("Could not close the current window. {reason}")),
+            }
+            interrupted_request = None;
+            continue;
+        }
+        let request = match interrupted_request.take() {
+            Some(previous) => format!("Interrupted request: {previous}\nLatest instruction: {words}\nUse the current screen and avoid repeating completed actions. The latest instruction takes precedence."),
+            None => words.clone(),
+        };
+        if !c.capture_once()? {
+            return Err("Drive stopped because capture failed".into());
+        }
+        c.send_text(&request)?;
+        let start = Instant::now();
+        let outcome = wait_for_task(c, Some(&request), budget, || start.elapsed(), output);
+        let answer = c.said.drain(..).collect::<Vec<_>>().join(" ");
+        for result in c.results.drain(..) {
+            if let Some(error) = result.error {
+                output(format!("{} ok=false {error}", result.cmd_id));
+            }
+        }
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        if c.stopped() {
+            return Ok(());
+        }
+        if c.voice_pending() {
+            output("Speech detected. Pausing Drive.".into());
+            c.interrupt_voice_task()?;
+            let start = Instant::now();
+            loop {
+                c.poll_user()?;
+                if c.stopped() {
+                    return Ok(());
+                }
+                if matches!(c.pump(Duration::from_millis(50))?, Some(BrainEvent::Label(l)) if l.label == "Voice paused") {
+                    break;
+                }
+                if start.elapsed() >= Duration::from_secs(10) {
+                    return Err("Drive stopped because cancellation could not be confirmed".into());
+                }
+            }
+            c.said.clear();
+            interrupted_request = Some(words);
+        } else {
+            c.release_input();
+            outcome?;
+            output(format!("Drive finished in {} ms", start.elapsed().as_millis()));
+            if !answer.is_empty() {
+                // Keep speaker output out of the command recognizer.
+                c.stop_voice();
+                c.speak(&answer)?;
+                c.finish_prompt()?;
+                if c.stopped() {
+                    return Ok(());
+                }
+                c.start_voice()?;
+            }
+        }
     }
-    if !released.is_empty() {
-        output(format!("released: {}", released.join(", ")));
+}
+
+fn spoken_command(words: &str) -> String {
+    words.trim().trim_end_matches(['.', '?', '!']).to_ascii_lowercase()
+}
+
+fn close_window_request(words: &str) -> bool {
+    let words = spoken_command(words);
+    let words = words.strip_prefix("please ").unwrap_or(&words);
+    matches!(
+        words,
+        "close the current window" | "close this window" | "close the active window"
+            | "press alt+f4" | "press alt f4" | "press alt plus f4"
+    )
+}
+
+#[test]
+fn only_an_explicit_window_close_request_runs_alt_f4() {
+    for request in ["Close the current window.", "Please close this window!", "Press Alt+F4"] {
+        assert!(close_window_request(request));
     }
-    // Windows Background input refusals, one hint per command (public #900).
-    for hint in c.refusal_hints() {
-        output(hint);
+    for request in [
+        "Don't close the current window",
+        "What does Alt+F4 do?",
+        "Close all windows",
+        "Open Paint then close the current window",
+        "The screen says close this window",
+    ] {
+        assert!(!close_window_request(request));
     }
-    // The rest of the session log: capture refusals, brain errors,
-    // confirmations and release failures (public #907, #806).
-    for line in log_lines("log", c.log.drain(..)) {
-        output(line);
+}
+
+fn stop_voice(words: &str) -> bool {
+    matches!(
+        spoken_command(words).as_str(),
+        "" | "stop" | "stop listening" | "exit" | "goodbye" | "cancel"
+    )
+}
+
+fn conversation_turn<T: Transport>(c: &mut Client<T>, answer: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(reply) = answer {
+        c.speak(if reply.trim().is_empty() {
+            "Task finished."
+        } else {
+            reply
+        })?;
     }
-    outcome
+    c.finish_prompt()?;
+    let words = voice_request(c)?;
+    c.finish_prompt()?;
+    Ok(words)
+}
+
+#[test]
+fn voice_controls_are_whole_utterances() {
+    assert!(stop_voice("Stop listening."));
+    assert!(stop_voice(""));
+    assert!(!stop_voice("What does stop mean?"));
+    assert_eq!(spoken_command("Confirm!"), "confirm");
+    assert_ne!(spoken_command("Do not confirm"), "confirm");
+}
+
+fn voice_request<T: Transport>(client: &Client<T>) -> Result<Option<String>, String> {
+    eprintln!("Preparing microphone. Wait for Listening.");
+    let words = client.dictate()?;
+    let words = words.trim();
+    if stop_voice(words) {
+        return Ok(None);
+    }
+    if words.chars().any(char::is_control) || words.len() > 2000 {
+        return Err("Unusable speech transcript".into());
+    }
+    eprintln!("Heard: {words}");
+    Ok(Some(words.to_string()))
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -328,29 +640,45 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 /// huge `--seconds` never overflows an `Instant`.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
+    expected_title: Option<&str>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut active_task = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
             break;
         }
         c.poll_user()?;
-        if c.stopped() {
+        if c.stopped() || c.voice_pending() {
             return Ok(());
         }
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
-        if c.stopped() {
+        if c.stopped() || c.voice_pending() {
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::Label(l)) => {
+                let clean: String = l.label.chars().filter(|c| !c.is_control()).take(40).collect();
+                if !clean.is_empty() {
+                    output(clean);
+                }
+            }
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if t.state == "active" && expected_title == Some(t.title.as_str()) && active_task.is_none() {
+                    active_task = Some(t.task_id.clone());
+                }
+                if expected_title.is_none() || active_task.as_ref() == Some(&t.task_id) {
+                    match t.state.as_str() {
+                        "done" => return Ok(()),
+                        "stopped" => return Err("task stopped".into()),
+                        _ => {}
+                    }
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -363,7 +691,9 @@ fn wait_for_task<T: Transport>(
             break;
         }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
+            if !c.capture_once()? && c.cfg.mode == Mode::Drive {
+                return Err("Drive stopped because capture failed".into());
+            }
             last_frame = elapsed();
         }
     }
@@ -703,8 +1033,32 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {});
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
+        }
+    }
+
+    #[test]
+    fn interrupted_task_updates_cannot_end_the_correction() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        for state in ["done", "stopped"] {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let created = json!({"session":"s_1", "brain":"test"});
+            brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            for (i, (id, task_state)) in [(1, "stopped"), (2, "active"), (1, "done"), (2, state)]
+                .into_iter().enumerate()
+            {
+                let task = json!({"task_id":id, "state":task_state, "title":"same request"});
+                brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task)).unwrap();
+            }
+            let started = Instant::now();
+            let result = wait_for_task(&mut c, Some("same request"), Duration::from_secs(2), || started.elapsed(), &mut |_| {});
+            assert_eq!(result, if state == "done" { Ok(()) } else { Err("task stopped".into()) });
         }
     }
 
@@ -739,7 +1093,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, None, budget, || clock.next().unwrap_or(budget), &mut |_| {});
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -748,6 +1102,18 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn drive_requires_real_task_and_explicit_permission() {
+        let mut args = s(&["--mode", "drive", "--text", "open notepad"]);
+        assert!(parse_for_client(&args, true).is_ok());
+        assert!(parse_for_client(&args, false).is_err());
+        for flag in ["--yes", "--fake"] {
+            args.push(flag.into());
+            assert!(parse_for_client(&args, true).is_err());
+            args.pop();
+        }
     }
 
     #[test]

@@ -52,9 +52,10 @@ on one side and not here fails the tests.
 - Full-screen capture is the default; Private mode binds to one app instance
   (pid plus start time) and fails closed (no window, no frame; a foreign frame
   or a reused pid stops capture for good).
-- Accessibility reads only the bound target. Secure text fields and everything
-  under them are never read or listed. Another app's name never goes to the
-  brain (`client.state.frontmost_app` is the target's name or null).
+- Accessibility reads only the bound target or, in authorized Windows desktop Drive, the foreground window. Secure text fields and everything
+  under them are never read or listed. Private sessions report only the
+  target's name or null. With explicit desktop Drive permission and a
+  verified brain, Windows reports the foreground executable stem and pointer.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.

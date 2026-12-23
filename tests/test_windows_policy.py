@@ -16,6 +16,49 @@ from freefall.decide.fake import FakeDecider
 from freefall.safety import gate
 
 
+@pytest.mark.parametrize("answer,expected", [(True, "allow"), (False, "deny"), (None, "deny")])
+def test_background_typing_requires_an_explicit_answer(monkeypatch, answer, expected):
+    from unittest.mock import AsyncMock
+
+    from brain_host import as_brain_host
+    from freefall.config import Config
+    from freefall.server.dispatch import WireGate
+
+    as_brain_host(monkeypatch, "windows")
+    s = SimpleNamespace(
+        cfg=Config(),
+        mode="background",
+        owner=True,
+        platform="windows",
+        private_capture=True,
+        target_app="notepad",
+        held=set(),
+        state={},
+        typed_line=gate.TypedLine(),
+        cmd_id="c_1",
+        label=AsyncMock(),
+        request=AsyncMock(return_value=answer),
+        emit=AsyncMock(),
+    )
+    check = WireGate(s, FakeDecider({"risk": 0}))
+    verdict = asyncio.run(check.check(parse_line('type "hello world"')))
+    assert verdict.action == expected
+    s.request.assert_awaited_once()
+    assert "hello world" in s.request.await_args.kwargs["summary"]
+
+
+@pytest.mark.parametrize("flag", ["owner", "consent", "platform", "mode", "local"])
+def test_desktop_elements_require_authorized_windows_drive(flag):
+    from freefall.server.session import Session
+
+    state = SimpleNamespace(owner=True, consent=True, platform="windows", mode="drive", local=False,
+                            target_app=None, private_capture=False)
+    assert Session.accepts_elements(state)
+    setattr(state, flag, flag == "local")
+    assert not Session.accepts_elements(state)
+
+
+
 @pytest.fixture(autouse=True)
 def windows_platform(monkeypatch):
     # A brain running on Windows with a client that names no platform: the

@@ -52,6 +52,36 @@ async def refuse(ws, c, error):
     await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error=error)])
 
 
+def test_windows_drive_waits_for_paint_before_replanning(monkeypatch):
+    from dataclasses import replace
+
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [['open "Paint"', "click 10 10"], ['done "Paint is open"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="open Paint and look at it", terra_voice=True)
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == 'open "Paint"'
+            await send(ws, "computer.command.results", results=[{
+                "cmd_id": first["cmd_id"], "at": 1, "ok": True,
+                "observed": {"open": "app", "opened_app": "Paint"},
+            }])
+            s.state["frontmost_app"] = "mspaint"
+            old = s.ring.newest()
+            s.ring.push(replace(old, jpeg=old.jpeg + b" ", t=s.clock.now(), meta={"captured": 2}), seq=old.seq + 1)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "Paint is open"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+    assert "Continue from the fresh screenshot" in seen[1][1]
+
+
 def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []
