@@ -35,3 +35,41 @@ def test_failure_stops_queue():
     with pytest.raises(RuntimeError):
         stream(3, "One. Two.", str, fail, events.append)
     assert events == ["PLAYING 3 0"]
+
+
+def test_cloud_rejects_redirects_and_bad_audio(monkeypatch):
+    import http.client
+    from freefall.audio.windows_tts import cloud_pcm, wav
+
+    class Endpoint:
+        status = 302
+
+        def __init__(self, host, timeout):
+            assert host == "api.openai.com" and timeout == 10
+
+        def request(self, method, path, body, headers):
+            assert method == "POST" and path == "/v1/audio/speech"
+            assert headers["Authorization"] == "Bearer dummy"
+
+        def getresponse(self):
+            return self
+
+        def getheader(self, *_):
+            return "audio/pcm"
+
+        def read(self, limit):
+            return b"x" * limit
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Endpoint)
+    with pytest.raises(ValueError):
+        cloud_pcm("Hello", "dummy")
+    Endpoint.status = 200
+    with pytest.raises(ValueError):
+        wav(cloud_pcm("Hello", "dummy"))
+    for invalid in (b"", b"x"):
+        with pytest.raises(ValueError):
+            wav(invalid)
+    assert wav(bytes(48)).startswith(b"RIFF")

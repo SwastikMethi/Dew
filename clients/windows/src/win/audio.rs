@@ -253,10 +253,15 @@ pub(super) struct BarVoice {
     engine: Option<(std::process::Child, mpsc::Receiver<String>)>,
     use_sapi: bool,
     turn: u64,
+    cloud: bool,
 }
 
 impl BarVoice {
-    fn start() -> Option<(std::process::Child, mpsc::Receiver<String>)> {
+    pub(super) fn new(cloud: bool) -> Self {
+        Self { cloud, turn: 0, use_sapi: false, engine: None }
+    }
+
+    fn start(cloud: bool) -> Option<(std::process::Child, mpsc::Receiver<String>)> {
         let exe = std::env::current_exe().ok()?;
         let root = exe.parent()?.parent()?;
         let runtime = root.join("tts-runtime");
@@ -267,7 +272,7 @@ impl BarVoice {
         }
         let mut child = Command::new(crate::brain::bundled_python(&exe)?)
             .args(["-I", "-B", "-u", "-X", "utf8", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
-            .arg(runtime).arg(model)
+            .arg(runtime).arg(model).arg(if cloud { "cloud" } else { "local" })
             .creation_flags(0x08000000)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().ok()?;
@@ -288,10 +293,10 @@ impl BarVoice {
         }
     }
 
-    pub(super) fn speak(&mut self, words: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    pub(super) fn speak(&mut self, words: &str, fallback: impl Fn(), cancelled: impl Fn() -> bool) -> Result<(), String> {
         if cancelled() { return Ok(()); }
         if !self.use_sapi && self.engine.is_none() {
-            self.engine = Self::start();
+            self.engine = Self::start(self.cloud);
             self.use_sapi = self.engine.is_none();
         }
         let esc = monitor::escapes();
@@ -310,6 +315,10 @@ impl BarVoice {
                         return Err("Playback stopped".into());
                     }
                     match events.recv_timeout(Duration::from_millis(25)) {
+                        Ok(state) if state == "LOCAL" => {
+                            self.cloud = false;
+                            fallback();
+                        }
                         Ok(state) if state == format!("DONE {turn} {seq}") && played => return Ok(()),
                         Ok(state) if state == format!("PLAYING {turn} {seq}") => {
                             played = true;
@@ -331,6 +340,7 @@ impl BarVoice {
             return Err("Local playback ended early".into());
         }
         if interrupted(esc) { return Err("Playback stopped".into()); }
+        fallback();
         speak_until(words, cancelled)
     }
 }

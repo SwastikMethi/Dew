@@ -309,6 +309,7 @@ enum Update {
     Consent(String, Sender<bool>),
     Finished(Result<(), String>),
     Speaking,
+    LocalVoice,
 }
 
 struct Bar {
@@ -317,6 +318,7 @@ struct Bar {
     expand: HWND,
     stop: HWND,
     send: HWND,
+    cloud: bool,
     mode: usize,
     left: bool,
     transition: Option<(std::time::Instant, bool)>,
@@ -422,6 +424,7 @@ impl Bar {
                 stop: button(w!("Stop"), STOP)?,
                 send: button(w!("Send"), SEND)?,
                 app: String::new(),
+                cloud: false,
                 mode: 0,
                 left: false,
                 transition: None,
@@ -505,6 +508,8 @@ impl Bar {
                 );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, checked(!self.cloud), 6, w!("Local AI voice (Kokoro)"));
+            let _ = AppendMenuW(menu, checked(self.cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
             let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
             let mut pos = RECT::default();
             let _ = GetWindowRect(self.scope, &mut pos);
@@ -520,6 +525,10 @@ impl Bar {
             )
             .0 as usize;
             let _ = DestroyMenu(menu);
+            if id == 6 || id == 7 {
+                self.cloud = id == 7;
+                return;
+            }
             if id == 5 {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 return;
@@ -757,6 +766,7 @@ impl Bar {
         }
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let cloud = self.cloud;
         let cancelled = stop.clone();
         let worker = std::thread::spawn(move || {
             let reply = tx.clone();
@@ -767,11 +777,13 @@ impl Bar {
             let speech_ui = tx.clone();
             let audio = std::thread::spawn(move || {
                 let init = super::init();
-                let mut voice = super::audio::BarVoice::default();
+                let mut voice = super::audio::BarVoice::new(cloud);
                 while let Ok((words, done, cancel)) = playback.recv() {
                     let _ = speech_ui.send(Update::Speaking);
                     let result = init.clone().and_then(|()| {
-                        voice.speak(&words, || cancel.load(Ordering::Acquire) || speech_stop.load(Ordering::Acquire))
+                        voice.speak(&words, || {
+                            let _ = speech_ui.send(Update::LocalVoice);
+                        }, || cancel.load(Ordering::Acquire) || speech_stop.load(Ordering::Acquire))
                     });
                     let _ = done.send(result);
                 }
@@ -908,6 +920,7 @@ impl Bar {
                     set(self.status, "Working");
                     self.layout();
                 }
+                Update::LocalVoice => set(self.status, "Local voice"),
                 Update::Speaking => set(self.status, "Speaking"),
                 Update::Event(FrontendEvent::Speak { .. }) => {}
                 Update::Event(FrontendEvent::Transcript(words)) => self.notice(&words),
