@@ -24,6 +24,121 @@ const ORANGE: COLORREF = COLORREF(0x2e79ff);
 const WHITE: COLORREF = COLORREF(0xf7f7f7);
 const MODES: [&str; 4] = ["dry-run", "guide", "background", "drive"];
 
+#[derive(Clone, Copy)]
+enum Icon {
+    Microphone,
+    Keyboard,
+    Collapse,
+    Stop,
+    Send,
+}
+
+// Keep native buttons and their text names. The bitmap only changes what they draw.
+fn button_icon(button: HWND, icon: Option<Icon>, size: i32) {
+    unsafe {
+        let bitmap = icon.and_then(|icon| draw_icon(button, icon, size));
+        let style = GetWindowLongPtrW(button, GWL_STYLE) & !(BS_BITMAP as isize);
+        if bitmap.is_some() {
+            SetWindowLongPtrW(button, GWL_STYLE, style | BS_BITMAP as isize);
+        }
+        let previous = SendMessageW(
+            button,
+            BM_SETIMAGE,
+            Some(WPARAM(IMAGE_BITMAP.0 as usize)),
+            Some(LPARAM(bitmap.map_or(0, |image| image.0 as isize))),
+        );
+        if bitmap.is_none() {
+            SetWindowLongPtrW(button, GWL_STYLE, style);
+        }
+        if previous.0 != 0 {
+            let _ = DeleteObject(HBITMAP(previous.0 as _).into());
+        }
+        let _ = InvalidateRect(Some(button), None, true);
+    }
+}
+
+fn draw_icon(button: HWND, icon: Icon, size: i32) -> Option<HBITMAP> {
+    unsafe {
+        let window_dc = GetDC(Some(button));
+        if window_dc.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(Some(window_dc));
+        let image = CreateCompatibleBitmap(window_dc, size, size);
+        ReleaseDC(Some(button), window_dc);
+        if dc.is_invalid() || image.is_invalid() {
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(image.into());
+            return None;
+        }
+        let old_image = SelectObject(dc, image.into());
+        let (background, ink) = match icon {
+            Icon::Microphone | Icon::Send => (ORANGE, BLACK),
+            Icon::Stop => (BLACK, ORANGE),
+            _ => (BLACK, WHITE),
+        };
+        let surface = CreateSolidBrush(background);
+        FillRect(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: size,
+                bottom: size,
+            },
+            surface,
+        );
+        let pen = CreatePen(PS_SOLID, (size / 13).max(1), ink);
+        let solid = CreateSolidBrush(ink);
+        let old_pen = SelectObject(dc, pen.into());
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let scale = |n| n * size / 24;
+        let line = |points: &[(i32, i32)]| {
+            let points: Vec<_> = points
+                .iter()
+                .map(|&(x, y)| POINT {
+                    x: scale(x),
+                    y: scale(y),
+                })
+                .collect();
+            let _ = Polyline(dc, &points);
+        };
+        match icon {
+            Icon::Microphone => {
+                let _ = RoundRect(dc, scale(9), scale(3), scale(16), scale(14), scale(6), scale(6));
+                line(&[(6, 10), (6, 13), (8, 16), (12, 18), (16, 16), (18, 13), (18, 10)]);
+                line(&[(12, 18), (12, 21)]);
+                line(&[(9, 21), (15, 21)]);
+            }
+            Icon::Keyboard => {
+                let _ = RoundRect(dc, scale(3), scale(6), scale(22), scale(19), scale(3), scale(3));
+                for x in [6, 10, 14, 18] {
+                    line(&[(x, 10), (x + 1, 10)]);
+                    line(&[(x, 13), (x + 1, 13)]);
+                }
+                line(&[(8, 16), (16, 16)]);
+            }
+            Icon::Collapse => line(&[(6, 9), (12, 15), (18, 9)]),
+            Icon::Stop => {
+                SelectObject(dc, solid.into());
+                let _ = RoundRect(dc, scale(6), scale(6), scale(19), scale(19), scale(4), scale(4));
+            }
+            Icon::Send => {
+                line(&[(12, 19), (12, 5)]);
+                line(&[(6, 11), (12, 5), (18, 11)]);
+            }
+        }
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_image);
+        let _ = DeleteObject(surface.into());
+        let _ = DeleteObject(solid.into());
+        let _ = DeleteObject(pen.into());
+        let _ = DeleteDC(dc);
+        Some(image)
+    }
+}
+
 thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
 }
@@ -244,7 +359,22 @@ impl Bar {
                 let _ = DeleteObject(self.font.into());
             }
             self.font = font;
-            set(self.expand, if self.expanded { "Hide" } else { "Type" });
+            set(
+                self.expand,
+                if self.expanded {
+                    "Collapse command box"
+                } else {
+                    "Type a command"
+                },
+            );
+            button_icon(self.mic, Some(Icon::Microphone), px(25));
+            button_icon(
+                self.expand,
+                Some(if self.expanded { Icon::Collapse } else { Icon::Keyboard }),
+                px(25),
+            );
+            button_icon(self.stop, Some(Icon::Stop), px(25));
+            button_icon(self.send, self.consent.is_none().then_some(Icon::Send), px(19));
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
@@ -594,6 +724,9 @@ pub fn run() -> Result<(), String> {
         }
         if let Some(mut bar) = BAR.with(|slot| slot.borrow_mut().take()) {
             bar.cancel();
+            for button in [bar.mic, bar.expand, bar.stop, bar.send] {
+                button_icon(button, None, 0);
+            }
             let _ = KillTimer(Some(hwnd), 1);
             let _ = DestroyWindow(hwnd);
             let _ = DeleteObject(bar.black.into());
@@ -601,4 +734,45 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_draw_visible_marks_at_normal_and_high_dpi() {
+        for size in [24, 48] {
+            for (icon, ink) in [
+                (Icon::Microphone, BLACK),
+                (Icon::Keyboard, WHITE),
+                (Icon::Collapse, WHITE),
+                (Icon::Stop, ORANGE),
+                (Icon::Send, BLACK),
+            ] {
+                let image = draw_icon(HWND::default(), icon, size).expect("icon bitmap");
+                // SAFETY: this test owns the bitmap and DC and restores the selected object.
+                let count = unsafe {
+                    let dc = CreateCompatibleDC(None);
+                    let old = SelectObject(dc, image.into());
+                    let mut count = 0;
+                    for y in 0..size {
+                        for x in 0..size {
+                            if GetPixel(dc, x, y) == ink {
+                                count += 1;
+                            }
+                        }
+                    }
+                    SelectObject(dc, old);
+                    let _ = DeleteDC(dc);
+                    let _ = DeleteObject(image.into());
+                    count
+                };
+                assert!(
+                    count >= 12 && count < size * size / 2,
+                    "unexpected icon pixel count: {count}"
+                );
+            }
+        }
+    }
 }
