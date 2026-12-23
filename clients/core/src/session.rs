@@ -21,6 +21,8 @@ use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
+pub const STOPPED_DURING_PROMPT: &str = "Stopped during prompt";
+
 #[test]
 fn spoken_close_posts_one_chord_only_if_the_foreground_stays_the_same() {
     use crate::backend::Input;
@@ -937,7 +939,7 @@ impl<T: Transport> Client<T> {
                 if matches!(e.kind, safety::UserEventKind::KeyDown { escape: true } | safety::UserEventKind::Stop)
                     && self.on_user_event(e)? == Decision::KillAll
                 {
-                    return Err("Stopped during prompt".into());
+                    return Err(STOPPED_DURING_PROMPT.into());
                 }
             }
         }

@@ -56,6 +56,7 @@ pub fn show(line: &str, m: &Mapping, target: TargetBinding, tree: &[UiaElement])
         return Err("Guide cue size or count limit".into());
     }
     // SAFETY: read the underlying window before creating a transparent overlay.
+    super::bar::avoid(POINT { x: left + width / 2, y: top + height / 2 })?;
     let owner = unsafe {
         WindowFromPoint(POINT {
             x: left + width / 2,

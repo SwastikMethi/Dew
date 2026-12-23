@@ -166,7 +166,6 @@ fn real(
         Some(ui) => (Gate::window(ui.ask), Some(ui.stop), Some(ui.events)),
         None => (Gate::terminal(a.yes), None, None),
     };
-    let bar_drive = stop.is_some() && a.mode == freefall_client_core::protocol::Mode::Drive;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -176,7 +175,6 @@ fn real(
             if stop
                 .as_ref()
                 .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire))
-                || (bar_drive && win::bar::owns_foreground())
             {
                 use freefall_client_core::safety::{UserEvent, UserEventKind};
                 events.push(UserEvent {

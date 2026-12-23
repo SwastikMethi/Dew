@@ -65,6 +65,7 @@ pub trait Accessibility {
 }
 
 pub enum VoiceEvent {
+    Ready,
     Transcript(String, u64),
     Idle,
 }

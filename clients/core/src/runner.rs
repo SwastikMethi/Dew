@@ -205,11 +205,14 @@ pub fn run_with_output(
 }
 
 pub enum FrontendEvent {
+    Preparing,
     Listening,
     Transcript(String),
     Working,
     Reply(String),
     Speak(String),
+    FollowUp(std::sync::mpsc::Sender<String>),
+    Notice(String),
 }
 
 pub fn run_with_frontend(
@@ -296,55 +299,24 @@ pub fn run_with_frontend(
             c.finish_prompt()?;
         }
     }
-    let interactive = frontend.is_none()
-        && cfg!(windows) && !a.fake && verified && std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1");
-    let mut request = text.clone();
-    if frontend.is_some() && !verified {
+    let interactive = cfg!(windows) && !a.fake && verified
+        && (frontend.is_some() || std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1"));
+    if frontend.is_some() && !interactive {
         return Err("The voice bar requires the verified bundled brain".into());
     }
-    let bar_voice = frontend.is_some() && request == "/voice";
-    if let Some(events) = frontend.as_deref_mut() {
-        if bar_voice {
-            events(FrontendEvent::Listening);
-            c.finish_prompt()?;
-            c.start_voice()?;
-            let start = Instant::now();
-            request = loop {
-                c.poll_user()?;
-                if c.stopped() {
-                    return Ok(());
-                }
-                match c.poll_voice()? {
-                    Some(crate::backend::VoiceEvent::Transcript(words, _)) if !words.trim().is_empty() => break words,
-                    _ if start.elapsed() >= Duration::from_secs(20) => return Err("No clear speech heard".into()),
-                    _ => std::thread::sleep(Duration::from_millis(25)),
-                }
-            };
-            c.stop_voice();
-            events(FrontendEvent::Transcript(request.clone()));
-        }
-        events(FrontendEvent::Working);
-        c.poll_user()?;
-        if c.stopped() {
-            return Ok(());
-        }
-    }
-    let talk = interactive && text == "/talk";
-    if talk && a.mode == Mode::Drive && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
-        return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output);
-    }
+    let mut request = text.clone();
+    let mut talk = interactive && text == "/talk";
     let mut voice = talk || (interactive && text == "/voice");
-    if talk {
-        output("Windows listens locally between replies. Transcripts and screen context go to the selected planner. Say stop listening, press Esc, or stay silent to finish.".into());
-        c.finish_prompt()?;
-        let Some(words) = conversation_turn(&mut c, None)? else {
-            return Ok(());
-        };
+    let portable = std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
+    if talk && a.mode == Mode::Drive && portable {
+        return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output, &mut frontend);
+    }
+    if voice {
+        if talk {
+            output("Windows listens locally between replies. Transcripts and screen context go to the selected planner. Say stop listening, press Esc, or stay silent to finish.".into());
+        }
+        let Some(words) = listen(&mut c, &mut frontend)? else { return Ok(()) };
         request = words;
-    } else if interactive && text == "/voice" {
-        let Some(words) = voice_request(&c)? else { return Ok(()) };
-        request = words;
-        c.finish_prompt()?;
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -353,6 +325,9 @@ pub fn run_with_frontend(
     if !sent {
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
+        if frontend.is_some() {
+            return Err("Capture failed. Check the selected window and try again.".into());
+        }
         if a.mode == Mode::Drive {
             return Err("Drive stopped because capture failed".into());
         }
@@ -373,9 +348,15 @@ pub fn run_with_frontend(
         }
     }
     loop {
+        if frontend.is_some() {
+            c.poll_user()?;
+            if c.stopped() { return Ok(()); }
+        }
+        notify(&mut frontend, FrontendEvent::Working);
         c.routine = None;
         c.direct_voice = voice && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1");
         c.send_text(&request)?;
+        let spoken = voice;
         voice = talk;
         let start = Instant::now();
         let outcome = wait_for_task(&mut c, None, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
@@ -383,6 +364,9 @@ pub fn run_with_frontend(
         // for error paths; this one reports what was released).
         let released = c.release_input();
         for r in c.results.drain(..) {
+            if let Some(error) = &r.error {
+                notify(&mut frontend, FrontendEvent::Notice(error.clone()));
+            }
             output(format!(
                 "{} ok={} {}",
                 r.cmd_id,
@@ -405,30 +389,25 @@ pub fn run_with_frontend(
         }
         // Windows Background input refusals, one hint per command (public #900).
         for hint in c.refusal_hints() {
-            output(hint);
+            report(&mut frontend, &mut output, hint);
         }
         // The rest of the session log: capture refusals, brain errors,
         // confirmations and release failures (public #907, #806).
         for line in log_lines("log", c.log.drain(..)) {
             output(line);
         }
-        if talk && outcome.is_err() && !c.stopped() && !answer.is_empty() {
+        if frontend.is_none() && talk && outcome.is_err() && !c.stopped() && !answer.is_empty() {
             c.speak(&answer)?;
         }
         outcome?;
-        if bar_voice && !c.stopped() && !answer.is_empty()
-            && let Some(events) = frontend.as_deref_mut()
-        {
-            events(FrontendEvent::Speak(answer));
-            return Ok(());
-        }
         if !interactive || c.stopped() {
             return Ok(());
         }
+        if spoken && (talk || frontend.is_some()) {
+            speak(&c, &mut frontend, if answer.is_empty() { "Task finished." } else { &answer })?;
+        }
         if talk {
-            let Some(words) = conversation_turn(&mut c, Some(&answer))? else {
-                return Ok(());
-            };
+            let Some(words) = listen(&mut c, &mut frontend)? else { return Ok(()) };
             request = words;
         } else {
             history.push(request);
@@ -436,26 +415,48 @@ pub fn run_with_frontend(
                 output("Use /save NAME to store this task and its steps locally for this app.".into());
             }
             loop {
-                let Some(line) =
-                    consent::ask_terminal("Follow-up, /voice, /speak, /history, or Enter to finish (capture paused): ")
-                else {
-                    return Ok(());
+                let line = if let Some(events) = frontend.as_deref_mut() {
+                    let (send, recv) = std::sync::mpsc::channel();
+                    events(FrontendEvent::FollowUp(send));
+                    loop {
+                        match recv.recv_timeout(Duration::from_millis(50)) {
+                            Ok(line) => break line,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => c.finish_prompt()?,
+                        }
+                    }
+                } else {
+                    let Some(line) = consent::ask_terminal("Follow-up, /voice, /speak, /history, or Enter to finish (capture paused): ") else {
+                        return Ok(());
+                    };
+                    line
                 };
                 match line.trim() {
                     "" => return Ok(()),
-                    "/voice" => match voice_request(&c) {
+                    "/talk" if frontend.is_some() => {
+                        if a.mode == Mode::Drive && portable {
+                            return drive_talk(&mut c, Duration::from_secs(a.seconds), &mut output, &mut frontend);
+                        }
+                        let Some(words) = listen(&mut c, &mut frontend)? else { return Ok(()) };
+                        request = words;
+                        talk = true;
+                        voice = true;
+                        break;
+                    }
+                    "/voice" => match listen(&mut c, &mut frontend) {
                         Ok(Some(words)) => {
                             voice = true;
                             request = words;
                             break;
                         }
                         Ok(None) => continue,
+                        Err(e) if frontend.is_some() => return Err(e),
                         Err(e) => output(e),
                     },
                     "/speak" => {
                         if answer.is_empty() {
-                            output("No spoken answer".into());
-                        } else if let Err(e) = c.speak(&answer) {
+                            report(&mut frontend, &mut output, "No spoken answer".into());
+                        } else if let Err(e) = speak(&c, &mut frontend, &answer) {
                             output(e);
                         }
                     }
@@ -464,15 +465,16 @@ pub fn run_with_frontend(
                             match crate::routines::save(app, command[6..].trim(), plan, &mut routines) {
                                 Ok(()) => {
                                     c.set_routines(&routines)?;
-                                    output(format!("Saved routines: {}", crate::routines::names(&routines)));
+                                    report(&mut frontend, &mut output, format!("Saved routines: {}", crate::routines::names(&routines)));
                                 }
-                                Err(e) => output(e),
+                                Err(e) => report(&mut frontend, &mut output, e),
                             }
                         } else {
-                            output("No replayable steps for this task".into());
+                            report(&mut frontend, &mut output, "No replayable steps for this task".into());
                         }
                     }
                     "/history" => {
+                        notify(&mut frontend, FrontendEvent::Notice(history.join("\r\n")));
                         for (i, item) in history.iter().enumerate() {
                             output(format!("{}  {}", i + 1, item));
                         }
@@ -494,17 +496,40 @@ pub fn run_with_frontend(
     }
 }
 
+type Frontend<'a> = Option<&'a mut dyn FnMut(FrontendEvent)>;
+
+fn notify(frontend: &mut Frontend<'_>, event: FrontendEvent) {
+    if let Some(events) = frontend { events(event); }
+}
+
+fn report(frontend: &mut Frontend<'_>, output: &mut impl FnMut(String), message: String) {
+    notify(frontend, FrontendEvent::Notice(message.clone()));
+    output(message);
+}
+
+fn speak<T: Transport>(c: &Client<T>, frontend: &mut Frontend<'_>, answer: &str) -> Result<(), String> {
+    if let Some(events) = frontend {
+        events(FrontendEvent::Speak(answer.to_owned()));
+        Ok(())
+    } else {
+        c.speak(answer)
+    }
+}
+
 fn drive_talk<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     output: &mut impl FnMut(String),
+    frontend: &mut Frontend<'_>,
 ) -> Result<(), String> {
     c.direct_voice = true;
     c.finish_prompt()?;
     c.start_voice()?;
     output("Listening during Drive. Speak to interrupt. Press Esc twice to stop.".into());
     let mut interrupted_request = None;
+    let mut ready = false;
     loop {
+        notify(frontend, if ready { FrontendEvent::Listening } else { FrontendEvent::Preparing });
         let wait = Instant::now();
         let (words, generation) = loop {
             c.poll_user()?;
@@ -512,6 +537,10 @@ fn drive_talk<T: Transport>(
                 return Ok(());
             }
             match c.poll_voice()? {
+                Some(VoiceEvent::Ready) => {
+                    ready = true;
+                    notify(frontend, FrontendEvent::Listening);
+                }
                 Some(VoiceEvent::Transcript(words, generation)) if !words.trim().is_empty() => {
                     break (words, generation);
                 }
@@ -534,6 +563,8 @@ fn drive_talk<T: Transport>(
         if c.voice_pending() {
             continue;
         }
+        notify(frontend, FrontendEvent::Transcript(words.clone()));
+        notify(frontend, FrontendEvent::Working);
         if close_window_request(&words) {
             match c.close_current_window() {
                 Ok(()) => output("Sent Alt+F4 to the current window.".into()),
@@ -589,12 +620,14 @@ fn drive_talk<T: Transport>(
             if !answer.is_empty() {
                 // Keep speaker output out of the command recognizer.
                 c.stop_voice();
-                c.speak(&answer)?;
+                notify(frontend, FrontendEvent::Reply(answer.clone()));
+                speak(c, frontend, &answer)?;
                 c.finish_prompt()?;
                 if c.stopped() {
                     return Ok(());
                 }
                 c.start_voice()?;
+                ready = false;
             }
         }
     }
@@ -637,17 +670,33 @@ fn stop_voice(words: &str) -> bool {
     )
 }
 
-fn conversation_turn<T: Transport>(c: &mut Client<T>, answer: Option<&str>) -> Result<Option<String>, String> {
-    if let Some(reply) = answer {
-        c.speak(if reply.trim().is_empty() {
-            "Task finished."
-        } else {
-            reply
-        })?;
+fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>) -> Result<Option<String>, String> {
+    c.finish_prompt()?;
+    let words = if frontend.is_some() && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
+        c.start_voice()?;
+        notify(frontend, FrontendEvent::Preparing);
+        let start = Instant::now();
+        let heard = loop {
+            c.poll_user()?;
+            if c.stopped() { break None; }
+            match c.poll_voice()? {
+                Some(VoiceEvent::Ready) => notify(frontend, FrontendEvent::Listening),
+                Some(VoiceEvent::Transcript(words, _)) => break checked_words(&words)?,
+                Some(VoiceEvent::Idle) => break None,
+                _ if start.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
+                _ => std::thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        c.stop_voice();
+        heard
+    } else {
+        notify(frontend, FrontendEvent::Listening);
+        voice_request(c)?
+    };
+    c.finish_prompt()?;
+    if let (Some(words), Some(events)) = (&words, frontend) {
+        events(FrontendEvent::Transcript(words.clone()));
     }
-    c.finish_prompt()?;
-    let words = voice_request(c)?;
-    c.finish_prompt()?;
     Ok(words)
 }
 
@@ -663,6 +712,12 @@ fn voice_controls_are_whole_utterances() {
 fn voice_request<T: Transport>(client: &Client<T>) -> Result<Option<String>, String> {
     eprintln!("Preparing microphone. Wait for Listening.");
     let words = client.dictate()?;
+    let checked = checked_words(&words)?;
+    if let Some(text) = &checked { eprintln!("Heard: {text}"); }
+    Ok(checked)
+}
+
+fn checked_words(words: &str) -> Result<Option<String>, String> {
     let words = words.trim();
     if stop_voice(words) {
         return Ok(None);
@@ -670,7 +725,7 @@ fn voice_request<T: Transport>(client: &Client<T>) -> Result<Option<String>, Str
     if words.chars().any(char::is_control) || words.len() > 2000 {
         return Err("Unusable speech transcript".into());
     }
-    eprintln!("Heard: {words}");
+
     Ok(Some(words.to_string()))
 }
 
