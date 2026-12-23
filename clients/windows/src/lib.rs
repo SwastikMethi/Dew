@@ -160,6 +160,12 @@ fn real(
     if frontend.is_some() && target.is_some_and(|t| t.pid == std::process::id()) {
         return Err("Select an app outside Terra".into());
     }
+    let mut frontend = frontend;
+    if let (Some(ui), Some(binding)) = (&mut frontend, target) {
+        let path = win::probe::image_path(binding.pid).ok_or("Target application closed")?;
+        let name = std::path::Path::new(&path).file_stem().and_then(|s| s.to_str()).ok_or("Invalid application name")?;
+        (ui.events)(runner::FrontendEvent::Scope(name.to_owned()));
+    }
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let (gate, stop, mut events) = match frontend {
