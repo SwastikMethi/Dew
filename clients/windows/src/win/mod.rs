@@ -2,6 +2,7 @@
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
 mod audio;
+pub(crate) mod doodle;
 pub(crate) mod bar;
 pub mod ax;
 pub mod capture;

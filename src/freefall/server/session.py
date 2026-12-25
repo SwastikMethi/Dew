@@ -1311,7 +1311,7 @@ class Session:
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 said = " ".join(b.said[-2:])
-                outcome = result.summary or said or result.status
+                outcome = said or result.summary or result.status
                 if result.status != "done":
                     outcome = (
                         f"not finished ({result.status}); {outcome}"

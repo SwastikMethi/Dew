@@ -650,7 +650,7 @@ fn drive_talk<T: Transport>(
     let mut ready = false;
     loop {
         if ready { listening(frontend, pause); } else { notify(frontend, FrontendEvent::Preparing); }
-        let wait = Instant::now();
+        let mut wait = Instant::now();
         let (words, generation, display) = loop {
             if let Some(next) = c.correction.take() { break (next, 0, None); }
             c.poll_user()?;
@@ -673,6 +673,7 @@ fn drive_talk<T: Transport>(
                     c.stop_voice();
                     c.start_voice()?;
                     ready = false;
+                    wait = Instant::now();
                     protected = false;
                     notify(frontend, FrontendEvent::Preparing);
                 }
@@ -688,10 +689,7 @@ fn drive_talk<T: Transport>(
                     c.accept_voice(generation);
                     report(frontend, output, "Speech unclear. Please repeat.".into());
                 }
-                Some(VoiceEvent::Idle)
-                    if interrupted_request.is_none() && !c.voice_pending()
-                        && wait.elapsed() >= Duration::from_secs(12) => return Ok(()),
-                _ if wait.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
+                _ if !ready && wait.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
                 _ => {}
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -1086,7 +1084,8 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
             c.start_voice()?;
             notify(frontend, FrontendEvent::Preparing);
         }
-        let start = Instant::now();
+        let mut ready = c.resume_voice;
+        let mut start = Instant::now();
         let heard = loop {
             c.poll_user()?;
             if c.stopped() || pause.poll() { break None; }
@@ -1101,9 +1100,12 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
                 Some(VoiceEvent::Reconnect) => {
                     c.stop_voice();
                     c.start_voice()?;
+                    ready = false;
+                    start = Instant::now();
                     notify(frontend, FrontendEvent::Preparing);
                 }
                 Some(VoiceEvent::Ready { echo_cancelled }) => {
+                    ready = true;
                     c.resume_voice = talk && echo_cancelled && interrupt_enabled(frontend);
                     listening(frontend, pause);
                 }
@@ -1116,10 +1118,7 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
                     c.accept_voice(generation);
                     if !c.voice_pending() || stop_voice(&words) { break checked_words(&words)?; }
                 }
-                // A long reply can leave an old idle marker ahead of the interruption.
-                Some(VoiceEvent::Idle) if !c.voice_pending() && start.elapsed() >= Duration::from_secs(12) => break None,
-                Some(VoiceEvent::Idle) => continue,
-                _ if start.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
+                _ if !ready && start.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
                 _ => std::thread::sleep(Duration::from_millis(25)),
             }
         };
@@ -1655,6 +1654,36 @@ mod tests {
             let outcome = wait_for_task(&mut c, None, None, budget, || clock.next().unwrap_or(budget), &mut |_| {}, &mut None);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn drive_listening_accepts_stop_after_long_silence() {
+        use crate::backend::Input;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        struct Voice(Arc<AtomicUsize>);
+        impl Input for Voice {
+            fn name(&self) -> &'static str { "test" }
+            fn start_voice(&mut self) -> Result<(), String> { Ok(()) }
+            fn poll_voice(&self) -> Result<Option<VoiceEvent>, String> {
+                Ok(Some(match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => VoiceEvent::Ready { echo_cancelled: false },
+                    1 => { std::thread::sleep(Duration::from_secs(13)); VoiceEvent::Idle },
+                    _ => VoiceEvent::Transcript("stop listening".into(), 0, false, None),
+                }))
+            }
+            fn post(&mut self, _: &[crate::plan::PlannedEvent], _: Mode,
+                    _: Option<crate::privacy::TargetBinding>) -> Result<&'static str, String> {
+                panic!("no desktop input expected")
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> { Ok(vec![]) }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let (mut backends, _) = fakes::backends(None);
+        backends.input = Box::new(Voice(count.clone()));
+        let mut c = Client::new(ClientConfig::new("test"), crate::transport::mem_pair().0, backends);
+        drive_talk(&mut c, Duration::from_secs(1), &mut |_| {}, &mut None, &mut Pause::default()).unwrap();
+        assert!(count.load(Ordering::SeqCst) >= 3);
     }
 
     #[test]

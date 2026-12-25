@@ -59,6 +59,7 @@ fn forward(e: Option<UserEvent>) {
         ) {
             ESCAPES.fetch_add(1, Ordering::SeqCst);
         }
+        super::doodle::takeover();
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
@@ -83,6 +84,9 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if wparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE && m.dwExtraInfo != crate::keys::EXTRA_INFO {
+            super::doodle::takeover();
+        }
         forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
     }
     // SAFETY: as above.
