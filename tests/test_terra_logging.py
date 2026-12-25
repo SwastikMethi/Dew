@@ -19,11 +19,53 @@ def test_turn_trace(tmp_path):
         log.event("shortcut", text="close window")
         log.event("reply_cut", raw='type "fixtureSecret"')
         log.event("computer.safety.finished", outcome="block", reason="not allowed")
+        log.event("answer", text="affirmative")
         log.event("interrupt", reason="stop")
     log.close()
     assert not log.failed and not files[1].exists() and all(f.exists() for f in files[2:])
     assert "fixtureSecret" not in files[0].read_text()
     assert [(e["task_id"], e["turn"]) for e in read_run(files[0]) if e["type"] == "interrupt"] == [("a",1),("b",1)]
+    assert [e["text"] for e in read_run(files[0]) if e["type"] == "answer"] == ["affirmative"] * 2
     broken = TerraLog(files[0], None, "x")
     broken.event("input")
     assert broken.failed
+
+
+def test_safety_diagnostics_keep_control_and_matched_rule_without_secrets(tmp_path, monkeypatch):
+    import asyncio
+    from brain_host import as_brain_host
+    as_brain_host(monkeypatch, "windows")
+    from freefall.commands import Command
+    from freefall.decide.fake import FakeDecider
+    from freefall.safety.gate import SafetyGate, Verdict
+    from freefall.server.dispatch import WireGate
+
+    log = TerraLog(tmp_path, SimpleNamespace(now=lambda: 1), "s_"+"a"*32)
+    class Session:
+        state = {}
+        cmd_id = "c_test"
+        async def emit(self, *args, **kwargs):
+            pass
+        def trace_bar(self, kind, **fields):
+            log.event(kind, **fields)
+
+    gate = WireGate.__new__(WireGate)
+    SafetyGate.__init__(gate, FakeDecider({"risk": 0}), platform="windows", confirmations=False)
+    gate.s = Session()
+    gate.terra_request = "compare morning flights"
+    def deny(el, reason):
+        cmd = Command(verb="el_press", args={"element": el}, raw="press #83")
+        result = asyncio.run(gate.finalize(cmd, Verdict("confirm", reason)))
+        assert result.action == "deny"
+        assert result.reason == "clarify one explicit action and target"
+    deny({"role":"button", "title":"Save and apply morning filter"},
+         'target is button "Save and apply morning filter"')
+    deny({"role":"password", "title":"privateValue"}, 'target is password "Save"')
+    log.close()
+    rows = [e for e in read_run(log.path) if e["type"] == "safety_diagnostic"]
+    assert rows[0]["control_name"] == "Save and apply morning filter"
+    assert rows[0]["control_role"] == "button"
+    assert rows[0]["safety_rule"] == "requested_action_missing"
+    assert rows[0]["cmd_id"] == "c_test"
+    assert "privateValue" not in log.path.read_text()
+    assert rows[1]["control_name"] == "[redacted]"

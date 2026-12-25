@@ -53,7 +53,7 @@ class TerraLog(Telemetry):
     """Allow only diagnostic scalars. Never serialize context, frames or element tables."""
     fields = set(("task_id turn cmd_id confirm_id source mode state text raw line error status reason "
                   "summary outcome risk verdict approved duration_ms ttft_ms frame_seq commands "
-                  "frontmost_app code message instant result said elapsed_ms").split())
+                  "frontmost_app code message instant result said elapsed_ms control_name control_role safety_rule").split())
     sensitive = re.compile(r"(?i)password|passcode|secret|bearer|cookie|authorization|api.?key|token|"
                            r"\b(pin|otp|cvv|type|paste|insert)\b|[\w.+-]+@|\d(?:[ -]?\d){12,}")
 

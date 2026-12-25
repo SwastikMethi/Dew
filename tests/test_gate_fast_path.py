@@ -509,3 +509,16 @@ def test_brain_still_asks_before_send(monkeypatch):
     ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "hi"\npress #3\ndone "sent"\n'))
     assert risk == ["Proposed action: press #3"]
     assert "press #3" not in ran  # the floor asked and the test refused
+
+
+@pytest.mark.parametrize("words,scope", [
+    ("close the last tab", ("tab", "last 1")),
+    ("close all Chrome windows", ("window", "app chrome")),
+    ("delete the selected files and folders", ("file", "selected")),
+    ("delete folder Reports", ("file", "folder-name reports")),
+    ("do not close the last tab", ("clarify", "")),
+    ("close this window and delete a.txt", ("clarify", "")),
+])
+def test_scoped_bar_only_plans_explicit_targets(words, scope):
+    from freefall.safety.gate import bar_target
+    assert bar_target(words) == scope

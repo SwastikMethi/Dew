@@ -177,8 +177,23 @@ def test_a_reported_ctrl_send_does_not_ask_with_confirmations_off(monkeypatch, p
 
 
 @pytest.mark.parametrize("task,line,under,expected", [
+    ("tab band karo", "press ctrl+w", "", "confirm"),
+    ("अब इस tab को बंद करों", "press ctrl+w", "", "confirm"),
+    ("window band kar do", "press alt+f4", "", "confirm"),
+    ("file हटा दो", "press del", "", "confirm"),
+    ("tab close mat karo", "press ctrl+w", "", "deny"),
+    ("टैब बंद नहीं करो", "press ctrl+w", "", "deny"),
+    ("मत भेजो", "press ctrl+return", "", "deny"),
+    ("भेज दो", "press ctrl+return", "", "confirm"),
+    ("replace karo", "press ctrl+s", "", "confirm"),
+    ("now try it", "press ctrl+w", "", "deny"),
+    ("delete file", "press shift+delete", "", "deny"),
+    ("permanently delete file", "press shift+delete", "", "confirm"),
     ("close tab", "press ctrl+w", "", "confirm"),
     ("close window", "press alt+f4", "", "confirm"),
+    ("close tab", "press alt+f4", "", "deny"),
+    ("close this window", "press ctrl+w", "", "deny"),
+    ("close this PDF window", "press alt+f4", "", "confirm"),
     ("close tab", "press ctrl+f4", "", "confirm"),
     ("delete file", "press del", "", "confirm"),
     ("overwrite document", "press ctrl+s", "", "confirm"),
@@ -187,7 +202,7 @@ def test_a_reported_ctrl_send_does_not_ask_with_confirmations_off(monkeypatch, p
     ("submit the form", "press return", "button Submit", "confirm"),
     ("close the window", "click 3 5", "", "deny"),
     ("press ctrl+w", "press ctrl+w", "", "confirm"),
-    ("delete it", "click 4 5", "button Delete", "confirm"),
+    ("delete it", "click 4 5", "button Delete", "deny"),
     ("submit form", "click 4 5", "button Submit", "confirm"),
     ("overwrite file", "click 4 5", "button Replace", "confirm"),
     ("send a message", "click 4 5", "button Send", "confirm"),
@@ -208,7 +223,9 @@ def test_bar_action_floor(monkeypatch, task, line, under, expected):
     verdict = gate.ordered_verdict(cmd, v)
     assert verdict.action == expected, verdict
     if expected == "confirm":
-        assert verdict.reason.startswith("Voice: ")
+        verify = task != "close this PDF window" and line in {"press ctrl+w", "press alt+f4", "press del"}
+        assert verdict.reason.startswith("Verify: " if verify else "Voice: ")
+    assert gate.terra_request == task
 
 
 def test_voice_request_ids_expire_and_resolve_only_once():
@@ -232,3 +249,18 @@ def test_voice_request_ids_expire_and_resolve_only_once():
         assert not s.pending
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("words,expected", [
+    ("close the current tab", ("tab", "")), ("tab band karo", ("tab", "")),
+    ("टैब बंद मत करो", ("clarify", "")), ("close the current depth", ("clarify", "")),
+    ("close the current", ("clarify", "")), ("close all tabs", ("tab", "all")),
+    ("switch to the Reviews tab and close it", ("tab", "name reviews")),
+    ("close Reviews and News tabs", ("tab", "name reviews|news")),
+    ("selected files delete karo", ("file", "files")),
+    ("delete report.pdf", ("file", "name report.pdf")),
+    ("permanently delete file", ("", "")), ("now try it", ("", "")),
+])
+def test_bar_targets(words, expected):
+    from freefall.safety.gate import bar_target
+    assert bar_target(words) == expected

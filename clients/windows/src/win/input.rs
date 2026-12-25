@@ -40,6 +40,12 @@ pub struct WinInput {
     accepted_voice: u64,
 }
 
+impl Drop for WinInput {
+    fn drop(&mut self) {
+        if let Some(worker) = self.voice_stream.take() { super::audio::release(worker); }
+    }
+}
+
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
@@ -307,8 +313,97 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn window_closed(&self, window: usize) -> bool {
+        // SAFETY: read-only check of the approved HWND, including owned save dialogs.
+        unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(probe::hwnd(window as isize))).as_bool() }
+    }
+
+    fn window_set(&self) -> Vec<(usize, TargetBinding, String, String)> {
+        probe::windows().into_iter().filter_map(|(h, info)| {
+            use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow};
+            unsafe {
+                let primary = MonitorFromPoint(windows::Win32::Foundation::POINT::default(), MONITOR_DEFAULTTONULL);
+                if primary.0.is_null() || MonitorFromWindow(probe::hwnd(h), MONITOR_DEFAULTTONULL) != primary {
+                    return None;
+                }
+            }
+            if !info.on_screen || matches!(probe::class_name(probe::hwnd(h)).as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "#32770") { return None; }
+            let title = probe::title(h);
+            let path = probe::image_path(info.owner.pid)?;
+            let app = std::path::Path::new(&path).file_stem()?.to_str()?.to_lowercase();
+            if title.is_empty() || info.owner.pid == std::process::id() { return None; }
+            Some((h as usize, info.owner, title, app))
+        }).collect()
+    }
+
+    fn close_window(&self, window: usize, owner: TargetBinding) -> Result<(), &'static str> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let h = probe::hwnd(window as isize);
+        if !owned_by(h, owner) || unsafe { GetLastActivePopup(h) } != h {
+            return Err("Window changed or a dialog needs attention.");
+        }
+        unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|_| "Windows refused close.")
+    }
+
+    fn explorer_file(&self, window: usize, spec: &str, expected: Option<&str>) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        let error = "Check Explorer selection, local drive and Recycle Bin settings. Nothing else will be attempted.";
+        if self.focused_window() != Some(window) || self.voice_onset() != 0 || !self.held().is_empty() {
+            return Err(error.into());
+        }
+        let root = std::env::var_os("SystemRoot").ok_or(error)?;
+        use std::io::{BufRead, Write};
+        use std::process::Stdio;
+        let start = monitor::user_input_count();
+        let esc = monitor::escapes();
+        let mut child = std::process::Command::new(std::path::PathBuf::from(root)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("recycle.ps1")])
+            .env("TERRA_SCOPE", spec).env("TERRA_HWND", window.to_string()).env("TERRA_FILE", expected.unwrap_or(""))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .creation_flags(0x08000000).spawn().map_err(|_| error)?;
+        let mut pipe = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut moved = 0;
+        let mut total = 0;
+        let token = loop {
+            let mut line = String::new();
+            if pipe.read_line(&mut line).unwrap_or(0) == 0 { break String::new(); }
+            let Some(progress) = line.trim().strip_prefix("READY ") else { break line.trim().to_owned(); };
+            let Some((n, count)) = progress.split_once(' ') else { break String::new(); };
+            moved = n.parse::<usize>().unwrap_or(0);
+            total = count.parse::<usize>().unwrap_or(0);
+            if expected.is_none() || moved >= total || start == u64::MAX || self.focused_window() != Some(window)
+                || self.voice_onset() != 0 || start != monitor::user_input_count() || esc != monitor::escapes()
+                || writeln!(child.stdin.as_mut().unwrap(), "GO").is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{moved} recycled, {} skipped. Focus or selection changed.",total-moved.min(total)));
+            }
+        };
+        drop(child.stdin.take());
+        if !child.wait().map_err(|_| error)?.success() || token.len() != 64
+            || !token.bytes().all(|b| b.is_ascii_hexdigit()) || expected.is_some_and(|v| token != v) {
+            if total > moved { return Err(format!("{moved} recycled, one uncertain, {} skipped. Check the Recycle Bin.",total-moved-1)); }
+            return Err(error.into());
+        }
+        Ok(token)
+    }
+
     fn window_title(&self) -> Option<String> {
         self.focused_window().map(|hwnd| probe::title(hwnd as isize)).filter(|s| !s.is_empty())
+    }
+
+    fn input_epoch(&self) -> u64 { monitor::user_input_count() }
+
+    fn restore_bar_focus(&self, window: usize, owner: TargetBinding, epoch: u64) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetLastActivePopup, SetForegroundWindow};
+        let saved = probe::hwnd(window as isize);
+        // Only give back focus taken by our own UI. Never raise another app over the user's.
+        if owned_by(saved, owner) && unsafe { GetLastActivePopup(saved) } == saved
+            && epoch != u64::MAX && self.input_epoch() == epoch && super::bar::owns_foreground() {
+            unsafe { let _ = SetForegroundWindow(saved); }
+        }
     }
 
     fn focused_window(&self) -> Option<usize> {
@@ -319,14 +414,17 @@ impl Input for WinInput {
 
     fn start_voice(&mut self) -> Result<(), String> {
         let mut worker = super::audio::ParakeetWorker::start()?;
-        worker.start_stream()?;
+        if let Err(reason) = worker.start_stream() {
+            super::audio::release(worker);
+            return Err(reason);
+        }
         self.accepted_voice = 0;
         self.voice_stream = Some(worker);
         Ok(())
     }
 
     fn stop_voice(&mut self) {
-        self.voice_stream = None;
+        if let Some(worker) = self.voice_stream.take() { super::audio::release(worker); }
     }
 
     fn voice_onset(&self) -> u64 {

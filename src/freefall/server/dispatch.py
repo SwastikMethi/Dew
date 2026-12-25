@@ -2,6 +2,8 @@
 
 import base64
 import math
+import json
+import re
 import os
 import uuid
 from contextlib import suppress
@@ -13,7 +15,7 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, command_element, describe_command, element_name, element_role, parse_line
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -120,6 +122,7 @@ def _reported_name(name: str) -> str:
 
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
+        self.approval_id = None
         self.s = session
         cfg = session.cfg
         live = session.mode != "dry-run"
@@ -178,9 +181,12 @@ class WireGate(SafetyGate):
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         if self.terra_request is not None:
-            if not verdict.reason.startswith("Voice: "):
+            if not verdict.reason.startswith(("Voice: ", "Verify: ")):
                 return False
+            self.approval_id = s.cmd_id
             what = verdict.reason
+            if what.startswith("Verify: ") and self.bar_scope and self.bar_scope[1]:
+                what += " " + self.bar_scope[1]
         approved = await s.request(
             key,
             "confirm.request",
@@ -190,15 +196,37 @@ class WireGate(SafetyGate):
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
-        await s.label("Working")
+        if approved is True or self.terra_request is None:
+            await s.label("Working")
         if self.terra_request is not None:
             self.declined = approved is not True
             s.trace_bar("approval", cmd_id=s.cmd_id, confirm_id=key, approved=approved is True)
         return approved is True
 
     async def finalize(self, cmd, v):
+        assessed = v
         v = self.ordered_verdict(cmd, v)
         s = self.s
+        if v.action == "deny" and self.terra_request is not None:
+            el = command_element(cmd)
+            role = element_role(el) if el else "unavailable"
+            name = element_name(el) if el else ""
+            if not el and assessed.reason.startswith("target is "):
+                description = assessed.reason.removeprefix("target is ")
+                match = re.match(r'^(\w+) ("(?:[^"\\]|\\.)*")', description)
+                if match:
+                    role = match.group(1)
+                    try:
+                        name = json.loads(match.group(2))
+                    except (ValueError, TypeError):
+                        name = ""
+            if ("password" in role.lower() or "secure" in role.lower()
+                    or el and (el.get("is_password") or el.get("isPassword")
+                               or el.get("password") or el.get("protected"))):
+                name = "[redacted]"
+            s.trace_bar("safety_diagnostic", cmd_id=s.cmd_id,
+                        control_role=role, control_name=name or "unavailable",
+                        safety_rule=v.safety_rule or v.reason)
         await s.emit(
             "computer.safety.finished",
             cmd_id=s.cmd_id,
@@ -424,6 +452,7 @@ def client_to_session(at, frame):
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _bar_replans = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -511,6 +540,34 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    async def _replan_bar(self, cmd, frame, error):
+        s = self.executor.s
+        if self._bar_replans >= 5:
+            self.killswitch.trigger("The target keeps changing. Bring the intended window forward and try again.")
+            return
+        self._bar_replans += 1
+        # A newer frame may already have been in flight when Windows refused input.
+        after = max(frame.seq, s.ring.newest().seq)
+        await s.label("Refreshing view")
+        fresh = await s.ring.wait_for(lambda f: f.seq > after, 5)
+        if not fresh:
+            self.killswitch.trigger("No fresh screen. Check the intended window and try again.")
+            return
+        if self.elements is not None and self.elements.received:
+            table = await self.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=1)
+            if not table or table.frame_seq < fresh.seq:
+                self.killswitch.trigger("Window controls did not refresh. Select the intended app and try again.")
+                return
+        self.feedback.append(
+            f"Recovery {self._bar_replans}/5: {cmd.verb} was NOT posted ({error}). "
+            "Recheck the intended app and the new screenshot and controls. Discard old element numbers and coordinates. "
+            "Check whether the previous step already achieved its goal. Continue only the unfinished request. "
+            "For missing results, try another source or a more specific search before answering. "
+            "Never repeat completed actions or reuse approvals. Ask if the target is unclear."
+        )
+        s.trace_bar("notice", text=f"Replanning {self._bar_replans}/5 after {error} on frame {fresh.seq}")
+        await s.label("Thinking")
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
@@ -575,10 +632,19 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if getattr(self.gate, "declined", False):
+            if error in ("Close unverified. Check for a save dialog. No retry.", "Approval expired: target changed"):
+                self.killswitch.trigger(error)
+            elif getattr(self.gate, "declined", False):
                 self.killswitch.trigger("voice approval cancelled")
             elif getattr(self.gate, "refusal", ""):
                 self.killswitch.trigger(self.gate.refusal)
+            elif self.gate.terra_request is not None and error in (
+                "stale_target", "off_target_window: foreground changed since the frame"
+            ):
+                if timing.extra.get("verdict") != "allow" or self.gate.bar_scope or self.gate.approval_id == cmd_id:
+                    self.killswitch.trigger("Target changed. Check the intended action and request it again.")
+                else:
+                    await self._replan_bar(cmd, frame, error)
             elif s.platform == "windows" and s.mode == "drive" and error == "off_target_window: foreground changed since the frame" and self._recoveries < MAX_RECOVERIES:
                 self._recoveries += 1
                 self.feedback.append("Foreground changed before input. Recheck the new screenshot and the intended app before acting.")

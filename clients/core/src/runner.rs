@@ -208,6 +208,7 @@ pub enum FrontendEvent {
     Preparing,
     Listening(std::sync::mpsc::Sender<()>),
     Paused(std::sync::mpsc::Sender<String>),
+    Preview(String),
     Transcript(String),
     Working,
     Progress(String),
@@ -216,8 +217,10 @@ pub enum FrontendEvent {
     Reply(String),
     TaskFinished(u64),
     CheckInterrupt(std::sync::mpsc::Sender<bool>),
+    PrepareSpeech(String),
     Speak {
         words: String,
+        ready: std::sync::mpsc::Sender<Instant>,
         done: std::sync::mpsc::Sender<Result<(), String>>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
@@ -377,11 +380,14 @@ pub fn run_with_frontend(
         voice = talk;
         let start = Instant::now();
         let mut streamed = 0;
-        let early = (spoken && frontend.is_some() && c.cfg.mode == Mode::Guide).then_some(&mut streamed);
+        let early = (spoken && frontend.is_some()).then_some(&mut streamed);
         let outcome = wait_for_task(&mut c, None, early, Duration::from_secs(a.seconds), || start.elapsed(), &mut output, &mut frontend);
         // Exit: let go of anything the agent still holds (the Drop does it too,
         // for error paths; this one reports what was released).
         let released = c.release_input();
+        if outcome.is_err() || c.voice_pending() || c.results.iter().any(|r| !r.ok) {
+            notify(&mut frontend, FrontendEvent::PrepareSpeech(String::new()));
+        }
         let failed_action = c.results.iter().any(|result| !result.ok);
         for r in c.results.drain(..) {
             if let Some(error) = &r.error {
@@ -535,8 +541,18 @@ fn report(frontend: &mut Frontend<'_>, output: &mut impl FnMut(String), message:
 }
 
 struct Playback {
+    queued: Instant,
+    ready: std::sync::mpsc::Receiver<Instant>,
     finished: std::sync::mpsc::Receiver<Result<(), String>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Playback {
+    fn trace_ready<T: Transport>(&self, c: &mut Client<T>) {
+        if let Ok(ready) = self.ready.try_recv() {
+            c.trace("playback", &format!("first_buffer_ms={}", ready.duration_since(self.queued).as_millis()));
+        }
+    }
 }
 
 impl Drop for Playback {
@@ -548,8 +564,10 @@ impl Drop for Playback {
 fn enqueue(frontend: &mut Frontend<'_>, answer: &str) -> Playback {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (done, finished) = std::sync::mpsc::channel();
-    notify(frontend, FrontendEvent::Speak { words: answer.into(), done, cancel: cancel.clone() });
-    Playback { finished, cancel }
+    let queued = Instant::now();
+    let (ready, started) = std::sync::mpsc::channel();
+    notify(frontend, FrontendEvent::Speak { words: answer.into(), ready, done, cancel: cancel.clone() });
+    Playback { queued, ready: started, finished, cancel }
 }
 
 fn speak<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, answer: &str) -> Result<(), String> {
@@ -567,6 +585,7 @@ fn finish_audio<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, au
         if c.voice_pending() {
             audio.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
+        audio.trace_ready(c);
         let result = audio.finished.recv_timeout(Duration::from_millis(25));
         if !matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
             c.trace("playback", if audio.cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -632,8 +651,8 @@ fn drive_talk<T: Transport>(
     loop {
         if ready { listening(frontend, pause); } else { notify(frontend, FrontendEvent::Preparing); }
         let wait = Instant::now();
-        let (words, generation) = loop {
-            if let Some(next) = c.correction.take() { break (next, 0); }
+        let (words, generation, display) = loop {
+            if let Some(next) = c.correction.take() { break (next, 0, None); }
             c.poll_user()?;
             if c.stopped() {
                 return Ok(());
@@ -644,6 +663,12 @@ fn drive_talk<T: Transport>(
             }
             if ready { pause.activity(c.voice_pending(), frontend); }
             match c.poll_voice()? {
+                Some(VoiceEvent::ParakeetFallback) => {
+                    notify(frontend, FrontendEvent::Notice("Shunya unavailable. Using Parakeet.".into()));
+                }
+                Some(VoiceEvent::Preview(text, generation)) => {
+                    if c.fresh_voice(generation) { notify(frontend, FrontendEvent::Preview(text)); }
+                }
                 Some(VoiceEvent::Reconnect) => {
                     c.stop_voice();
                     c.start_voice()?;
@@ -656,10 +681,10 @@ fn drive_talk<T: Transport>(
                     ready = true;
                     listening(frontend, pause);
                 }
-                Some(VoiceEvent::Transcript(words, generation, _)) if !words.trim().is_empty() => {
-                    break (words, generation);
+                Some(VoiceEvent::Transcript(words, generation, _, display)) if !words.trim().is_empty() => {
+                    break (words, generation, display);
                 }
-                Some(VoiceEvent::Transcript(_, generation, _)) => {
+                Some(VoiceEvent::Transcript(_, generation, _, _)) => {
                     c.accept_voice(generation);
                     report(frontend, output, "Speech unclear. Please repeat.".into());
                 }
@@ -681,7 +706,13 @@ fn drive_talk<T: Transport>(
         if c.voice_pending() {
             continue;
         }
-        notify(frontend, FrontendEvent::Transcript(words.clone()));
+        if let Some(action) = c.last_confirmation.take()
+            && generation != 0 && approval_reply(&words, &action) == Some(true) {
+            interrupted_request = None;
+            report(frontend, output, "No approval pending. Repeat the request if needed.".into());
+            continue;
+        }
+        notify(frontend, FrontendEvent::Transcript(display.unwrap_or_else(|| words.clone())));
         notify(frontend, FrontendEvent::Working);
         if !c.bar && close_window_request(&words) {
             c.trace("shortcut", &words);
@@ -692,18 +723,37 @@ fn drive_talk<T: Transport>(
             interrupted_request = None;
             continue;
         }
-        let request = match interrupted_request.take() {
-            Some(previous) => format!("Interrupted request: {previous}\nLatest instruction: {words}\nUse the current screen and avoid repeating completed actions. The latest instruction takes precedence."),
-            None => words.clone(),
-        };
         if !c.capture_once()? {
             return Err("Drive stopped because capture failed".into());
         }
+        let prior = interrupted_request.take();
+        let retry = c.bar && retry_request(&words);
+        let request = match prior {
+            Some(previous) if retry && c.requested_target.is_some()
+                && c.request_snapshot(false) == c.requested_target => {
+                    c.trace("notice", &words);
+                    previous
+                }
+            _ if retry => {
+                report(frontend, output, "Please repeat the action and its target.".into());
+                continue;
+            }
+            Some(_) if c.bar => words.clone(),
+            Some(previous) => format!("Interrupted request: {previous}\nLatest instruction: {words}\nUse the current screen and avoid repeating completed actions. The latest instruction takes precedence."),
+            None => words.clone(),
+        };
         c.send_request(&request, true)?;
         let start = Instant::now();
-        let outcome = wait_for_task(c, Some(&request), None, budget, || start.elapsed(), output, frontend);
+        let mut streamed = 0;
+        let early = frontend.is_some().then_some(&mut streamed);
+        let outcome = wait_for_task(c, Some(&request), early, budget, || start.elapsed(), output, frontend);
+        if outcome.is_err() || c.voice_pending() || c.results.iter().any(|r| !r.ok) {
+            notify(frontend, FrontendEvent::PrepareSpeech(String::new()));
+        }
         let sentences = std::mem::take(&mut c.said);
         let failed_action = c.results.iter().any(|result| !result.ok);
+        let unfinished = c.results.is_empty() && c.last_confirmation.is_none() && !retry
+            && c.voice_pending() && outcome.is_ok() && !c.stopped() && c.requested_target.is_some();
         for result in c.results.drain(..) {
             if let Some(error) = result.error {
                 report(frontend, output, format!("{} ok=false {error}", result.cmd_id));
@@ -718,7 +768,7 @@ fn drive_talk<T: Transport>(
         if c.voice_pending() {
             output("Speech detected. Pausing Drive.".into());
             cancel_voice_task(c)?;
-            interrupted_request = Some(words);
+            if !c.bar || unfinished { interrupted_request = Some(words); }
         } else {
             c.release_input();
             if c.correction.is_some() { continue; }
@@ -743,37 +793,49 @@ fn drive_talk<T: Transport>(
     }
 }
 
-fn approval_reply(words: &str) -> Option<bool> {
+fn approval_reply(words: &str, action: &str) -> Option<bool> {
     let reply = spoken_command(words).replace(',', "");
+    let specific = reply.strip_prefix("yes ").unwrap_or(&reply);
+    let verb = action.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if matches!(verb.as_str(), "close" | "delete" | "overwrite" | "send" | "submit")
+        && (specific == format!("{verb} it") || specific == format!("please {verb} it")) {
+        return Some(true);
+    }
     match reply.as_str() {
-        "yes" | "yes please" | "sure" | "go ahead" | "yes go ahead" | "do it" | "please do" |
-        "yes do it" | "okay" | "ok" | "absolutely" | "yeah" => Some(true),
-        "" | "what" | "sorry" | "repeat" | "say that again" => None,
-        _ => Some(false),
+        "yes" | "yes please" | "sure" | "go ahead" | "go ahead please" | "do it" | "please do" => Some(true),
+        "yes go ahead" | "yes do it" | "please go ahead" | "go for it" | "do it please" | "okay" | "ok" | "absolutely" | "yeah" => Some(true),
+        _ if reply.split_whitespace().any(|w| matches!(w, "no" | "not" | "never" | "don't" | "cancel" | "stop" | "wait" | "instead" | "but" | "open" | "search" | "switch" | "show" | "find")) => Some(false),
+        _ => None,
     }
 }
 
 #[test]
 fn only_whole_spoken_approvals_count() {
     for yes in ["Sure.", "Yes, please", "Go ahead!", "Do it"] {
-        assert_eq!(approval_reply(yes), Some(true));
+        assert_eq!(approval_reply(yes, "Close the active window"), Some(true));
     }
     for no in ["Yes, but wait", "don't do it", "not sure", "instead open Chrome", "no"] {
-        assert_eq!(approval_reply(no), Some(false));
+        assert_eq!(approval_reply(no, "Close the active window"), Some(false));
     }
-    assert_eq!(approval_reply(""), None);
+    assert_eq!(approval_reply("Yes, close it.", "Close the active window"), Some(true));
+    assert_ne!(approval_reply("Yes, delete it.", "Close the active window"), Some(true));
+    assert_eq!(approval_reply("", "Close the active window"), None);
 }
 
 fn ask_voice<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>,
-                           request: &crate::protocol::ConfirmRequest) -> Result<bool, String> {
+                           request: &crate::protocol::ConfirmRequest) -> Result<Option<String>, String> {
     let started = Instant::now();
     let limit = Duration::from_secs_f64(request.countdown_s.clamp(0., 60.));
     let active = c.mic_active;
     let result = (|| -> Result<_, String> {
-        let Some(target) = c.approval_target() else {
-            return Err("Cannot verify the active target. Select it and retry.".into());
-        };
+        if request.summary.starts_with("Verify: ") {
+            let target = c.verify_action(&request.summary)?;
+            if c.voice_pending() || c.approval_interrupted()? { return Ok(None); }
+            return Ok(Some(target));
+        }
+        let target = c.approval_target(true)?;
         let action = request.summary.trim_start_matches("Voice: ");
+        c.last_confirmation = action.split_whitespace().next().map(str::to_owned);
         if active && !c.echo_protected {
             return Err("Confirmation needs microphone echo control.".into());
         }
@@ -807,26 +869,31 @@ fn ask_voice<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>,
                 c.start_voice()?;
             }
             let mut ready = active || attempt > 0;
-            if ready { notify(frontend, FrontendEvent::Progress("Reply by mic".into())); }
+            if ready { notify(frontend, FrontendEvent::Progress("Reply by voice".into())); }
             loop {
                 if c.approval_interrupted()? { return Ok(None); }
                 if c.stopped() || started.elapsed() >= limit { return Ok(None); }
                 match c.poll_voice()? {
                     Some(VoiceEvent::Ready { echo_cancelled: true }) => {
                         ready = true;
-                        notify(frontend, FrontendEvent::Progress("Reply by mic".into()));
+                        notify(frontend, FrontendEvent::Progress("Reply by voice".into()));
                     }
                     Some(VoiceEvent::Ready { .. } | VoiceEvent::Reconnect) =>
                         return Err("Confirmation cancelled. Check microphone and echo control.".into()),
-                    Some(VoiceEvent::Transcript(words, generation, quiet)) => {
+                    Some(VoiceEvent::ParakeetFallback) => return Ok(None),
+                    Some(VoiceEvent::Preview(..)) => {}
+                    Some(VoiceEvent::Transcript(words, generation, quiet, _)) => {
                         if !ready || !c.fresh_voice(generation) { return Ok(None); }
                         c.accept_voice(generation);
                         if !quiet {
                             c.trace("notice", "Playback overlapped confirmation");
                             break;
                         }
-                        c.trace("answer", &words);
-                        match approval_reply(&words) {
+                        let answer = approval_reply(&words, action);
+                        c.trace("answer", match answer {
+                            Some(true) => "affirmative", Some(false) => "declined", None => "unclear",
+                        });
+                        match answer {
                             None => break,
                             Some(false) => {
                                 let next = spoken_command(&words);
@@ -841,13 +908,18 @@ fn ask_voice<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>,
                                 // A second onset voids the first answer before anything posts.
                                 let quiet = Instant::now();
                                 while quiet.elapsed() < Duration::from_millis(1200) {
-                                    if c.approval_interrupted()? || started.elapsed() >= limit || c.voice_pending()
-                                        || !matches!(c.poll_voice()?, None | Some(VoiceEvent::Idle)) {
-                                        return Ok(None);
+                                    if c.approval_interrupted()? { return Err("Approval interrupted by input.".into()); }
+                                    if started.elapsed() >= limit { return Err("Approval timed out.".into()); }
+                                    if c.voice_pending() { return Err("New speech cancelled approval.".into()); }
+                                    match c.poll_voice()? {
+                                        None | Some(VoiceEvent::Idle) => {}
+                                        Some(VoiceEvent::Preview(_, id) | VoiceEvent::Transcript(_, id, ..))
+                                            if id == generation => {}
+                                        _ => return Err("Voice changed. Approval cancelled.".into()),
                                     }
                                     std::thread::sleep(Duration::from_millis(25));
                                 }
-                                if c.approval_target().as_ref() != Some(&target) || c.voice_pending() {
+                                if c.approval_target(false)? != target || c.voice_pending() {
                                     return Err("Target changed. Approval cancelled.".into());
                                 }
                                 return Ok(Some(target));
@@ -862,20 +934,34 @@ fn ask_voice<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>,
     })();
     if !active && c.mic_active { c.stop_voice(); }
     let notice = match &result {
+        Ok(Some(_)) if request.summary.starts_with("Verify: ") => "Target verified.",
         Ok(Some(_)) => "Approved once.",
         Ok(None) => "Cancelled. No action taken.",
         Err(error) => error,
     };
     c.trace("notice", notice);
     notify(frontend, FrontendEvent::Notice(notice.to_owned()));
-    let approval = result.unwrap_or(None);
-    let approved = approval.is_some();
-    c.answer_voice(request, approval)?;
-    Ok(approved)
+    let reason = (!matches!(result, Ok(Some(_)))).then(|| notice.to_owned());
+    c.answer_voice(request, result.unwrap_or(None))?;
+    Ok(reason)
 }
 
 fn spoken_command(words: &str) -> String {
     words.trim().trim_end_matches(['.', '?', '!']).to_ascii_lowercase()
+}
+
+fn retry_request(words: &str) -> bool {
+    matches!(spoken_command(words).trim_end_matches('।').replace(',', "").as_str(),
+        "now try it" | "try it again" | "ab karo" | "ab kar do" | "अब करो" | "अब कर दो")
+}
+
+#[test]
+fn retry_excludes_new_instructions_and_approvals() {
+    assert!(retry_request("Now, try it."));
+    assert!(retry_request("अब करो।"));
+    for words in ["yes", "ab mat karo", "try it again and send", "not now"] {
+        assert!(!retry_request(words));
+    }
 }
 
 fn close_window_request(words: &str) -> bool {
@@ -992,6 +1078,7 @@ fn listening(frontend: &mut Frontend<'_>, pause: &mut Pause) {
 
 fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &mut Pause, talk: bool) -> Result<Option<String>, String> {
     c.finish_prompt()?;
+    let mut display = None;
     let words = if frontend.is_some() && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1") {
         if c.resume_voice {
             listening(frontend, pause);
@@ -1005,6 +1092,12 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
             if c.stopped() || pause.poll() { break None; }
             pause.activity(c.voice_pending(), frontend);
             match c.poll_voice()? {
+                Some(VoiceEvent::ParakeetFallback) => {
+                    notify(frontend, FrontendEvent::Notice("Shunya unavailable. Using Parakeet.".into()));
+                }
+                Some(VoiceEvent::Preview(text, generation)) => {
+                    if c.fresh_voice(generation) { notify(frontend, FrontendEvent::Preview(text)); }
+                }
                 Some(VoiceEvent::Reconnect) => {
                     c.stop_voice();
                     c.start_voice()?;
@@ -1014,11 +1107,12 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
                     c.resume_voice = talk && echo_cancelled && interrupt_enabled(frontend);
                     listening(frontend, pause);
                 }
-                Some(VoiceEvent::Transcript(words, generation, _)) if words.trim().is_empty() => {
+                Some(VoiceEvent::Transcript(words, generation, _, _)) if words.trim().is_empty() => {
                     c.accept_voice(generation);
                     notify(frontend, FrontendEvent::Notice("Speech unclear. Please repeat.".into()));
                 }
-                Some(VoiceEvent::Transcript(words, generation, _)) => {
+                Some(VoiceEvent::Transcript(words, generation, _, shown)) => {
+                    display = shown;
                     c.accept_voice(generation);
                     if !c.voice_pending() || stop_voice(&words) { break checked_words(&words)?; }
                 }
@@ -1037,7 +1131,7 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
     };
     c.finish_prompt()?;
     if let (Some(words), Some(events)) = (&words, frontend) {
-        events(FrontendEvent::Transcript(words.clone()));
+        events(FrontendEvent::Transcript(display.unwrap_or_else(|| words.clone())));
     }
     Ok(words)
 }
@@ -1106,7 +1200,7 @@ fn wait_for_task<T: Transport>(
     let mut last_frame = Duration::ZERO;
     let mut playing: Option<Playback> = None;
     let mut active_task = None;
-    let mut cancelled = false;
+    let mut cancelled = None;
     let mut failure = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
@@ -1119,13 +1213,19 @@ fn wait_for_task<T: Transport>(
         }
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
         if c.stopped() || c.voice_pending() {
+            if matches!(&event, Some(BrainEvent::ConfirmRequest(_) | BrainEvent::Error(_)))
+                || matches!(&event, Some(BrainEvent::TaskUpdated(t)) if t.state == "done" || t.state == "stopped") {
+                c.requested_target = None;
+            }
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
             Some(BrainEvent::ConfirmRequest(ref request)) if c.bar && c.direct_voice
                 && c.cfg.mode == Mode::Drive && c.cfg.owner_token.is_some()
-                && request.summary.starts_with("Voice: ") => {
-                cancelled = !ask_voice(c, frontend, request)?;
+                && (request.summary.starts_with("Voice: ") || request.summary.starts_with("Verify: ")) => {
+                cancelled = ask_voice(c, frontend, request)?;
+                if cancelled.is_some() { notify(frontend, FrontendEvent::Progress("Blocked".into())); }
+                c.requested_target = None;
             }
             Some(BrainEvent::Label(l)) => {
                 let clean: String = l.label.chars().filter(|c| !c.is_control()).take(40).collect();
@@ -1134,29 +1234,10 @@ fn wait_for_task<T: Transport>(
                     output(clean);
                 }
             }
-            // Guide cannot issue desktop actions. Other modes must wait for acknowledgements.
-            Some(BrainEvent::Say(_)) if active_task.is_some() && failure.is_none() => {
-                if let Some(count) = streamed.as_deref_mut() {
-                    if let Some(audio) = &playing {
-                        match audio.finished.try_recv() {
-                            Ok(Ok(())) => playing = None,
-                            Ok(Err(error)) => {
-                                notify(frontend, FrontendEvent::Notice(error));
-                                streamed = None;
-                                playing = None;
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if playing.is_none() && c.said.len() == *count + 1 {
-                        let text = c.said[*count].clone();
-                        c.trace("reply", &text);
-                        notify(frontend, FrontendEvent::Reply(text.clone()));
-                        playing = Some(enqueue(frontend, &text));
-                        *count += 1;
-                    }
-                }
+            // Drive can pre-render locally. Only the success path after wait_for_task can play it.
+            Some(BrainEvent::Say(_)) if streamed.is_some() && c.cfg.mode == Mode::Drive
+                && active_task.is_some() && failure.is_none() && c.said.len() == 1 => {
+                notify(frontend, FrontendEvent::PrepareSpeech(c.said[0].clone()));
             }
             Some(BrainEvent::TaskUpdated(t)) => {
                 if t.state == "active" && expected_title.is_none_or(|title| title == t.title) && active_task.is_none() {
@@ -1165,15 +1246,23 @@ fn wait_for_task<T: Transport>(
                 if (expected_title.is_none() && active_task.is_none()) || active_task.as_ref() == Some(&t.task_id) {
                     match t.state.as_str() {
                         "done" => {
+                            // Only a completed replan supersedes a refused, never-posted step.
+                            if c.bar && c.direct_voice && cancelled.is_none() {
+                                c.results.retain(|r| !crate::session::replan_error(r.error.as_deref()));
+                            }
+                            if !c.results.is_empty() && c.results.iter().all(|result| result.ok &&
+                                result.observed.as_ref().and_then(|v| v.get("verified")).and_then(|v| v.as_bool()) == Some(true)) {
+                                notify(frontend, FrontendEvent::Progress("Done".into()));
+                            }
                             if let Some(id) = t.task_id.as_u64() {
                                 notify(frontend, FrontendEvent::TaskFinished(id));
                             }
                             if let Some(audio) = playing { finish_audio(c, frontend, audio)?; }
                             return Ok(());
                         }
-                        "stopped" if cancelled => {
+                        "stopped" if cancelled.is_some() => {
                             c.said.clear();
-                            c.said.push("Cancelled.".into());
+                            c.said.push(cancelled.take().unwrap());
                             return Ok(());
                         }
                         "stopped" => return Err(failure.unwrap_or_else(|| "task stopped".into())),
@@ -1190,6 +1279,30 @@ fn wait_for_task<T: Transport>(
                 failure = Some(e.message);
             }
             _ => {}
+        }
+        // Recheck queued Guide lines on idle polls too. The next line may arrive during playback.
+        if c.cfg.mode == Mode::Guide && active_task.is_some() && failure.is_none()
+            && let Some(count) = streamed.as_deref_mut() {
+            if let Some(audio) = &playing {
+                audio.trace_ready(c);
+                match audio.finished.try_recv() {
+                    Ok(Ok(())) => playing = None,
+                    Ok(Err(error)) => {
+                        notify(frontend, FrontendEvent::Notice(error));
+                        streamed = None;
+                        playing = None;
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if playing.is_none() && *count < c.said.len() {
+                let text = c.said[*count].clone();
+                c.trace("reply", &text);
+                notify(frontend, FrontendEvent::Reply(text.clone()));
+                playing = Some(enqueue(frontend, &text));
+                *count += 1;
+            }
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
@@ -1584,7 +1697,9 @@ mod tests {
         use crate::transport::mem_pair;
         use serde_json::json;
         let (transport, mut brain) = mem_pair();
-        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Guide;
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
         for (i, (kind, data)) in [
             (ev::SESSION_CREATED, json!({"session":"s_1","brain":"test"})),
             (ev::TASK_UPDATED, json!({"task_id":1,"state":"active","title":"read"})),
@@ -1593,17 +1708,61 @@ mod tests {
             brain.send_text(encode(kind, Some("s_1"), 0.0, i as u64 + 1, data)).unwrap();
         }
         c.start(Duration::from_secs(1)).unwrap();
-        let mut ui = |event| if let FrontendEvent::Speak { done, .. } = event {
-            done.send(Ok(())).unwrap();
-            brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 4,
-                &json!({"task_id":1,"state":"done","title":"read"}))).unwrap();
+        let mut ui = |event| if let FrontendEvent::Speak { words, done, .. } = event {
+            if words == "A sentence." {
+                brain.send_text(encode(ev::SAY, Some("s_1"), 0.0, 4,
+                    &json!({"text":"Another."}))).unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    done.send(Ok(())).unwrap();
+                });
+            } else {
+                assert_eq!(words, "Another.");
+                done.send(Ok(())).unwrap();
+                brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.0, 5,
+                    &json!({"task_id":1,"state":"done","title":"read"}))).unwrap();
+            }
         };
         let mut streamed = 0;
         let start = Instant::now();
         wait_for_task(&mut c, None, Some(&mut streamed), Duration::from_secs(2),
             || start.elapsed(), &mut |_| {}, &mut Some(&mut ui)).unwrap();
-        assert_eq!(streamed, 1);
+        assert_eq!(streamed, 2);
         assert!(c.said[streamed..].is_empty());
+    }
+
+    #[test]
+    fn drive_only_prepares_speech_until_success() {
+        use crate::protocol::{encode, ev};
+        use serde_json::json;
+        for state in ["done", "stopped"] {
+            let (transport, mut brain) = crate::transport::mem_pair();
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = Mode::Drive;
+            let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+            for (i, (kind, data)) in [
+                (ev::SESSION_CREATED, json!({"session":"s_1","brain":"test"})),
+                (ev::TASK_UPDATED, json!({"task_id":1,"state":"active","title":"drive"})),
+                (ev::SAY, json!({"text":"Opened."})),
+                (ev::TASK_UPDATED, json!({"task_id":1,"state":state,"title":"drive"})),
+            ].iter().enumerate() {
+                brain.send_text(encode(kind, Some("s_1"), 0.0, i as u64 + 1, data)).unwrap();
+            }
+            c.start(Duration::from_secs(1)).unwrap();
+            let mut prepared = Vec::new();
+            let mut ui = |event| match event {
+                FrontendEvent::PrepareSpeech(text) => prepared.push(text),
+                FrontendEvent::Speak { .. } => panic!("unacknowledged Drive speech"),
+                _ => {}
+            };
+            let mut streamed = 0;
+            let start = Instant::now();
+            let result = wait_for_task(&mut c, Some("drive"), Some(&mut streamed), Duration::from_secs(2),
+                || start.elapsed(), &mut |_| {}, &mut Some(&mut ui));
+            assert_eq!(result.is_ok(), state == "done");
+            assert_eq!(prepared, ["Opened."]);
+            assert_eq!(streamed, 0);
+        }
     }
 
     #[test]
@@ -1650,9 +1809,18 @@ mod tests {
                 let task = json!({"task_id":id, "state":task_state, "title":"same request"});
                 brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task)).unwrap();
             }
+            c.bar = true;
+            c.direct_voice = true;
+            for error in ["stale_target", "off_target_window: foreground changed since the frame", "Approval expired: target changed"] {
+                c.results.push(crate::protocol::CommandResult {
+                    cmd_id: error.into(), ok: false, at: 1., error: Some(error.into()), observed: None,
+                });
+            }
             let started = Instant::now();
             let result = wait_for_task(&mut c, Some("same request"), None, Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
             assert_eq!(result, if state == "done" { Ok(()) } else { Err("task stopped".into()) });
+            assert_eq!(c.results.len(), if state == "done" { 1 } else { 3 });
+            assert_eq!(c.results.last().unwrap().error.as_deref(), Some("Approval expired: target changed"));
         }
     }
 

@@ -93,6 +93,14 @@ def emit_transcript(recognizer, pcm, rate, replies, *, quiet=False):
 
 
 def stream(recognizer, replies, frames, continuous=True):
+    if continuous and getattr(recognizer, "live", False):
+        from .windows_shunya import LiveDecoder
+        with closing(LiveDecoder(recognizer)) as live:
+            return _capture(recognizer, replies, frames, continuous, live)
+    return _capture(recognizer, replies, frames, continuous, None)
+
+
+def _capture(recognizer, replies, frames, continuous, live):
     vad = EnergyVAD()
     idle_since = time.monotonic()
     ready = False
@@ -108,6 +116,10 @@ def stream(recognizer, replies, frames, continuous=True):
             print("READY", file=sys.stderr, flush=True)
             ready = True
         if pcm is None:
+            if live and live.pending:
+                live.reset()
+                if not vad._active:
+                    print('{"text":""}', file=replies, flush=True)
             # Never splice the ends of an utterance across playback or a lost packet.
             if vad._active:
                 idle_since = time.monotonic()
@@ -119,20 +131,58 @@ def stream(recognizer, replies, frames, continuous=True):
         elif quiet_ms < 500:
             quiet_ms = quiet_ms + 30 if rms_dbfs(pcm) < vad.min_db else 0
         else:
-            for event in vad.feed(pcm, emit_speech=False):
+            preview_due = (live is not None and live.pending is None
+                           and vad._t >= live.next_preview and rms_dbfs(pcm) >= vad.min_db)
+            for event in vad.feed(pcm, emit_speech=preview_due):
                 if event.kind == "start" and continuous:
+                    if live:
+                        live.start(event.t)
                     print('{"onset":true}', file=replies, flush=True)
+                elif live and event.kind in ("speech", "end"):
+                    live.submit(event, rate, quiet)
+                    idle_since = time.monotonic()
                 elif event.kind == "end":
                     emit_transcript(recognizer, event.pcm, rate, replies, quiet=quiet)
                     if not continuous:
                         return
                     idle_since = time.monotonic()
+        if live:
+            result = live.poll()
+            if result:
+                print(json.dumps(result), file=replies, flush=True)
         if not vad._active and time.monotonic() - idle_since >= 12:
             if not continuous:
                 print('{"text":""}', file=replies, flush=True)
                 return
             print('{"idle":true}', file=replies, flush=True)
             idle_since = time.monotonic()
+
+
+def sessions(source, replies):
+    """A stopped acknowledgement fences all prior drafts, onsets and finals."""
+    from queue import Queue
+    from threading import Event, Thread
+
+    requests = Queue()
+    stopped = Event()
+
+    def read():
+        try:
+            for line in source:
+                if line.strip() == "STOP":
+                    stopped.set()
+                requests.put(line.strip())
+        finally:
+            stopped.set()
+            requests.put(None)
+
+    Thread(target=read, daemon=True).start()
+    while (line := requests.get()) is not None:
+        if line == "STOP":
+            stopped.clear()
+            print("STOPPED", file=replies, flush=True)
+        else:
+            yield line, stopped
 
 
 def main() -> None:
@@ -145,12 +195,36 @@ def main() -> None:
     os.environ["PATH"] = os.pathsep.join(map(str, directories)) + os.pathsep + os.environ.get("PATH", "")
     for directory in directories:
         _dll_handles.append(os.add_dll_directory(str(directory)))
-    recognizer = Recognizer()
-    for line in sys.stdin:
+    recognizer = None
+    fallback = False
+    shared = os.environ.get("TERRA_SHARED_STT") == "1"
+    model = os.environ.get("TERRA_LOCAL_STT")
+    if shared and model not in ("shunya", "turbo"):
+        raise ValueError("Invalid local model")
+    from .windows_shunya import Shunya, TrialError
+    if model in ("shunya", "turbo", "groq"):
+        try:
+            recognizer = Shunya(runtime.parent / "stt-trial", model)
+        except Exception as exc:
+            if shared or model != "shunya":
+                reason = str(exc) if isinstance(exc, TrialError) else "Speech trial unavailable"
+                print(json.dumps({"error": reason}), file=replies, flush=True)
+                return
+            log(f"shunya_unavailable={type(exc).__name__}")
+            fallback = True
+            print("STT_FALLBACK", file=sys.stderr, flush=True)
+    if recognizer is None:
+        recognizer = Recognizer()
+    if shared:
+        print("WARM", file=replies, flush=True)
+    requests = sessions(sys.stdin, replies) if shared else ((line, None) for line in sys.stdin)
+    for line, stopped in requests:
         continuous = False
         try:
             request = json.loads(line)
             continuous = request.get("stream") is True
+            if continuous and fallback:
+                print('{"fallback":"parakeet"}', file=replies, flush=True)
             if not continuous and "wav" in request:
                 emit_transcript(recognizer, *read_wav(request["wav"]), replies)
                 continue
@@ -158,17 +232,22 @@ def main() -> None:
 
             try:
                 with closing(mic_chunks()) as frames:
-                    stream(recognizer, replies, frames, continuous)
+                    from itertools import takewhile
+                    source = takewhile(lambda _: not stopped.is_set(), frames) if stopped else frames
+                    stream(recognizer, replies, source, continuous)
             except DeviceChanged:
                 if not continuous:
                     raise
                 print('{"reconnect":true}', file=replies, flush=True)
-            if continuous:
+            if continuous and not shared:
                 return
         except Exception as exc:
             log(f"error={type(exc).__name__}")
-            print(json.dumps({"error": "Local speech failed"}), file=replies, flush=True)
-            if continuous:
+            reason = str(exc) if isinstance(exc, TrialError) else "Local speech failed"
+            if isinstance(exc, TimeoutError):
+                reason = "Speech recognition timed out"
+            print(json.dumps({"error": reason}), file=replies, flush=True)
+            if continuous and not shared:
                 return
 
 

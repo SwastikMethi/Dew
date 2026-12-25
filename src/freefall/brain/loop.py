@@ -210,6 +210,7 @@ class BrainConfig:
     draw_visible: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     windows_desktop: bool = False
+    terra_bar: bool = False
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
@@ -1795,6 +1796,7 @@ class Brain:
             language=self.cfg.language,
             app_client=self.cfg.app_client,
             windows_desktop=self.cfg.windows_desktop,
+            terra_bar=self.cfg.terra_bar,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )

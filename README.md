@@ -1,3 +1,13 @@
+# Dew
+
+Windows source for the Terra voice bar, based on [Freefall](https://github.com/walidboulanouar/freefall) under the [MIT license](LICENSE).
+
+The current build uses Libra for speech and either Whisper Large V3 Turbo (default) or Shunya for recognition. See the [Windows guide](clients/windows/README.md#terra-bar-with-local-speech) and [bar controls](FLOATING_WINDOW_CURRENT_DESIGN.md).
+
+This is a source release. Building the client requires the pinned Rust workspace. Voice features require external model files, a prepared Windows runtime and a configured planner. The installer and downloads in the upstream documentation below belong to Freefall.
+
+## Upstream Freefall reference
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
@@ -7,7 +17,7 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/SwastikMethi/Dew/actions/workflows/ci.yml"><img src="https://github.com/SwastikMethi/Dew/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Windows-preview-0078D4" alt="Windows preview">
