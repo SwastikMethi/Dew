@@ -3,7 +3,7 @@
 # this file with:
 #   uv pip compile --universal --generate-hashes --python-version 3.11 \
 #     scripts/ci/requirements-tools.in -o scripts/ci/requirements-tools.txt
-ruff==0.17.6
+ruff==0.17.7
 mypy==2.4.1
 pip-audit==2.10.1
 zizmor==1.33.1
