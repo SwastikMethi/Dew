@@ -79,6 +79,7 @@ fn refused_and_replayed_approvals_cannot_post() {
     let mut c = Client::new(ClientConfig::new("test"), transport, backends);
     let request = ConfirmRequest { confirm_id: "unique".into(), cmd_id: Some("c1".into()),
         summary: "Voice: Close this window".into(), countdown_s: 60.0 };
+    assert_eq!(c.approval_target(true).err(), Some("Select a window and retry."));
     c.answer_voice(&request, None).unwrap();
     let cmd: WireCommand = serde_json::from_value(json!({"cmd_id":"c1","line":"press alt+f4"})).unwrap();
     for _ in 0..2 {
@@ -250,6 +251,8 @@ pub struct Client<T: Transport> {
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
+    request_epoch: u64,
+    awaiting_replan: bool,
     active_window: Option<(TargetBinding, isize)>,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -258,8 +261,10 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
-    approval: Option<(String, ApprovalTarget)>,
+    approval: Option<(String, ApprovalTarget, String)>,
+    pub(crate) requested_target: Option<ApprovalTarget>,
     approval_commands: std::collections::HashSet<String>,
+    pub(crate) last_confirmation: Option<String>,
     pub(crate) correction: Option<String>,
     pub(crate) bar: bool,
     pub(crate) mic_active: bool,
@@ -281,35 +286,92 @@ pub struct Client<T: Transport> {
     refusals: Vec<InputRefusal>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ApprovalTarget {
     window: usize,
     pub title: String,
     process: TargetBinding,
     controls: Vec<AxElement>,
     pub selection: Vec<(usize, bool, String)>,
+    tabs: Vec<Tab>,
+    windows: Vec<Window>,
+    file: Option<String>,
 }
 
 impl<T: Transport> Client<T> {
-    pub(crate) fn approval_target(&mut self) -> Option<ApprovalTarget> {
-        if !self.b.input.held().is_empty() { return None; }
-        let window = self.b.input.focused_window()?;
-        let title = self.b.input.window_title()?;
-        let (_, mapping, focus) = self.frames.back()?;
-        if *focus != Some(window) { return None; }
-        let target = self.element_target()?;
-        let nodes = self.b.ax.tree(target, mapping.region, mapping.frame).ok()?;
+    pub(crate) fn approval_target(&mut self, refresh: bool) -> Result<ApprovalTarget, &'static str> {
+        if !self.b.input.held().is_empty() { return Err("Release held keys and retry."); }
+        let mut front = self.b.input.focused_window();
+        if refresh && self.bar && front.is_none() {
+            self.trace("notice", "Foreground unavailable during capture. Waiting for focus.");
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(10));
+                front = self.b.input.focused_window();
+                if front.is_some() || self.voice_pending() || self.stopped { break; }
+            }
+        }
+        let window = front.ok_or("Select a window and retry.")?;
+        let title = self.b.input.window_title().ok_or("Cannot verify window title. Select the window and retry.")?;
+        if self.desktop_drive() {
+            let active = self.b.ax.foreground().ok_or("Select an app on the shared display and retry.")?;
+            if active.1 as usize != window || self.active_window.is_some_and(|old| old != active) {
+                return Err("Foreground app changed. Retry.");
+            }
+            if refresh && (self.active_window.is_none() || self.frames.back().is_some_and(|f| f.2.is_none())) {
+                if !self.capture_once().unwrap_or(false) || self.active_window != Some(active) {
+                    return Err("Cannot refresh the same window. Retry.");
+                }
+            }
+        }
+        let (_, mapping, focus) = self.frames.back().ok_or("No screen frame. Retry.")?;
+        if *focus != Some(window) { return Err("Window changed since capture. Retry."); }
+        let target = self.element_target().ok_or("Cannot verify app identity. Retry.")?;
+        let nodes = self.b.ax.tree(target, mapping.region, mapping.frame)
+            .map_err(|_| "Cannot verify window controls. Retry.")?;
         let (controls, _) = privacy::element_table(&nodes, target, mapping.frame);
         let selection = self.b.ax.approval_selection();
-        (self.b.input.focused_window() == Some(window) && self.element_target() == Some(target))
-            .then_some(ApprovalTarget {window, title, process: target, controls, selection})
+        if self.b.input.focused_window() != Some(window) || self.element_target() != Some(target)
+            || self.b.input.window_title().as_ref() != Some(&title) {
+            return Err("Target changed. Approval cancelled.");
+        }
+        Ok(ApprovalTarget {window, title, process: target, controls, selection,
+            tabs: self.b.ax.tabs(), windows: Vec::new(), file: None})
+    }
+
+    pub(crate) fn verify_action(&mut self, action: &str) -> Result<ApprovalTarget, &'static str> {
+        let mut current = self.approval_target(true)?;
+        let requested = self.requested_target.as_ref().ok_or("Select the intended window and retry.")?;
+        let (kind, spec) = action_spec(action);
+        if !same_request(requested, &current, kind) {
+            return Err("Target changed. Select the intended window and retry.");
+        }
+        match kind {
+            "window" if !spec.is_empty() => {
+                if !self.desktop_drive() { return Err("Select the app in desktop Drive first."); }
+                current.windows = resolve_windows(&requested.windows, spec)?;
+                if resolve_windows(&self.b.input.window_set(), spec)? != current.windows { return Err("Windows changed. Retry."); }
+            }
+            "window" => {}
+            "tab" => {
+                if !requested.windows.iter().any(|w| w.0 == current.window && matches!(w.3.as_str(),
+                    "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "chromium")) {
+                    return Err("Select a supported browser window first.");
+                }
+                resolve_tabs(&current.tabs, spec)?;
+            }
+            "recycle" => {
+                current.file = Some(self.b.input.explorer_file(current.window, spec, None).map_err(|_| "Check Explorer selection, drive or Recycle Bin settings.")?);
+            }
+            _ => return Err("Unknown verification request."),
+        }
+        Ok(current)
     }
 
     pub(crate) fn answer_voice(&mut self, request: &crate::protocol::ConfirmRequest,
                                target: Option<ApprovalTarget>) -> Result<(), String> {
         self.approval = request.cmd_id.clone()
             .filter(|id| !id.is_empty() && self.approval_commands.insert(id.clone()))
-            .zip(target);
+            .zip(target).map(|(id, target)| (id, target, request.summary.clone()));
         self.send(ev::CONFIRM_REPLY, &ConfirmReply {
             confirm_id: request.confirm_id.clone(), approved: self.approval.is_some(),
         })
@@ -334,13 +396,17 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
+            request_epoch: 0,
+            awaiting_replan: false,
             active_window: None,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
             approval: None,
+            requested_target: None,
             approval_commands: Default::default(),
+            last_confirmation: None,
             correction: None,
             mic_active: false,
             echo_protected: false,
@@ -553,11 +619,23 @@ impl<T: Transport> Client<T> {
         self.send_request(text, false)
     }
 
+    pub(crate) fn request_snapshot(&mut self, refresh: bool) -> Option<ApprovalTarget> {
+        let mut snapshot = self.approval_target(refresh).ok()?;
+        snapshot.windows = self.b.input.window_set();
+        snapshot.windows.sort_by_key(|w| w.0);
+        Some(snapshot)
+    }
+
     pub(crate) fn send_request(&mut self, text: &str, voice: bool) -> Result<(), String> {
         self.approval = None;
         if self.bar {
+            self.awaiting_replan = false;
+            self.request_epoch = self.b.input.input_epoch();
+            self.requested_target = if self.direct_voice && self.cfg.mode == Mode::Drive {
+                self.request_snapshot(true)
+            } else { None };
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": self.direct_voice,
-                "source": if voice { "voice" } else { "typed" }}));
+                "verify_targets": true, "source": if voice { "voice" } else { "typed" }}));
         }
         if self.direct_voice {
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": true}));
@@ -775,7 +853,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::ConfirmRequest(r) => {
                 if self.bar && self.direct_voice && !self.stopped && self.cfg.mode == Mode::Drive
-                    && self.cfg.owner_token.is_some() && r.summary.starts_with("Voice: ") {
+                    && self.cfg.owner_token.is_some() && (r.summary.starts_with("Voice: ") || r.summary.starts_with("Verify: ")) {
                     // The runner owns playback and the mic. Never pump recursively here.
                     return Ok(());
                 }
@@ -856,10 +934,31 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
-            let result = self.execute(&c);
+            let mut result = self.execute(&c);
+            let replan = self.bar && self.direct_voice && self.desktop_drive() && replan_error(result.error.as_deref());
+            if replan {
+                if self.approval_commands.contains(&c.cmd_id) {
+                    result.error = Some("Approval expired: target changed".into());
+                } else if self.settle_for_replan(&c) {
+                    self.awaiting_replan = true;
+                    self.tables.clear();
+                    self.last_table = None;
+                    refresh = true;
+                } else {
+                    result.error = Some("Focus changed or input interrupted. Select the intended window and retry.".into());
+                }
+            }
             refresh |= result.ok && lines::parse(&c.line).is_ok_and(|line| line.posts_input());
             self.finished.push(result);
             self.queue.pop_front();
+            if replan {
+                // A queued continuation was planned against the same invalid observation.
+                let at = self.now();
+                self.finished.extend(self.queue.drain(..).map(|next| CommandResult {
+                    cmd_id: next.cmd_id, at, ok: false, observed: None,
+                    error: Some("Skipped after target changed".into()),
+                }));
+            }
         }
         self.send_results()?;
         if self.direct_voice && self.cfg.mode == Mode::Drive && refresh && !self.voice_pending()
@@ -868,6 +967,32 @@ impl<T: Transport> Client<T> {
             return Err("Drive stopped because capture failed".into());
         }
         Ok(())
+    }
+
+    fn settle_for_replan(&mut self, c: &WireCommand) -> bool {
+        let mut previous = None;
+        for attempt in 0..10 {
+            if self.stopped || self.voice_pending() || self.request_epoch == u64::MAX
+                || self.b.input.input_epoch() != self.request_epoch || !self.b.input.held().is_empty() {
+                return false;
+            }
+            if attempt == 0 && let Some(hwnd) = self.frames.iter()
+                .find(|f| Some(f.0) == c.frame_seq.or(c.seq)).and_then(|f| f.2) {
+                // Capturing Terra itself can clear active_window. Only use a saved identity for this exact frame.
+                let owner = self.active_window.filter(|w| w.1 as usize == hwnd).map(|w| w.0)
+                    .or_else(|| self.requested_target.as_ref().filter(|t| t.window == hwnd).map(|t| t.process));
+                if let Some(owner) = owner {
+                    self.b.input.restore_bar_focus(hwnd, owner, self.request_epoch);
+                }
+            }
+            let front = self.b.ax.foreground();
+            if front.is_some() && front == previous && front.map(|f| f.1 as usize) == self.b.input.focused_window() {
+                return true;
+            }
+            previous = front;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        false
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -901,13 +1026,33 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let mut closing = None;
+        let mut tabs = None;
+        let mut windows = None;
+        let mut recycle = None;
+        let mut verified = None;
         if self.approval_commands.contains(&c.cmd_id) {
-            let Some((id, target)) = self.approval.take() else {
+            let Some((id, mut target, summary)) = self.approval.take() else {
                 return Err("Approval missing or already consumed".into());
             };
-            if id != c.cmd_id || self.approval_target().as_ref() != Some(&target)
+            let file = target.file.take();
+            let (kind, spec) = action_spec(&summary);
+            if id != c.cmd_id || !same_request(&target, &self.approval_target(false)?, kind)
                 || self.approval_interrupted()? || self.voice_pending() {
                 return Err("Approval expired: target changed".into());
+            }
+            verified = Some((target.window, target.process));
+            if summary.starts_with("Verify: ") {
+                match (kind, c.line.as_str()) {
+                    ("window", "press alt+f4") if !spec.is_empty() => windows = Some((target.windows, spec.to_owned())),
+                    ("window", "press alt+f4") => {}
+                    ("tab", "press ctrl+w") => tabs = Some((target.window, target.tabs, spec.to_owned())),
+                    ("recycle", "press del") => recycle = Some((target.window, file.ok_or("No file identity")?, spec.to_owned())),
+                    _ => return Err("Command differs from the verified action".into()),
+                }
+            }
+            if c.line.trim().eq_ignore_ascii_case("press alt+f4") {
+                closing = Some(target.window);
             }
         } else {
             self.approval = None;
@@ -964,7 +1109,16 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if self.awaiting_replan && !matches!(&line, Line::Release { .. }) {
+            if self.b.input.input_epoch() != self.request_epoch {
+                return Err("User input during recovery. Select the intended window and retry.".into());
+            }
+            self.awaiting_replan = false;
+        }
         if line.is_element() {
+            if self.bar && self.direct_voice && self.desktop_drive() && self.element_target().is_none() {
+                return Err(FOCUS_CHANGED.into());
+            }
             return self.run_element(c, &line);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
@@ -984,15 +1138,94 @@ impl<T: Transport> Client<T> {
         if self.direct_voice && self.cfg.mode == Mode::Drive
             && (focus.is_none() || *focus != self.b.input.focused_window())
         {
-            return Err("off_target_window: foreground changed since the frame".into());
+            return Err(FOCUS_CHANGED.into());
         }
         let events = plan::plan(&line, mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
-            Ok(via) => Ok(json!({ "via": via })),
+        if let Some((window, process)) = verified {
+            if *focus != Some(window) || self.b.input.focused_window() != Some(window)
+                || self.element_target() != Some(process) || self.voice_pending() || self.stopped {
+                return Err("Verified window lost focus".into());
+            }
+        }
+        if let Some((window, token, spec)) = recycle {
+            self.b.input.explorer_file(window, &spec, Some(&token))?;
+            return Ok(json!({"via":"recycle-bin","verified":true}));
+        }
+        if let Some((list, spec)) = windows {
+            let mut front = verified.map(|t| t.0);
+            if resolve_windows(&self.b.input.window_set(), &spec)? != list { return Err("Windows changed.".into()); }
+            for (done, w) in list.iter().enumerate() {
+                if front.is_none() || self.b.input.focused_window() != front || !self.b.input.window_set().contains(w)
+                    || self.approval_interrupted()? || self.voice_pending() {
+                    return Err(format!("{done} closed. Focus or target changed."));
+                }
+                self.b.input.close_window(w.0, w.1).map_err(|e| format!("{done} closed. {e}"))?;
+                for _ in 0..24 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if self.b.input.window_closed(w.0) { break; }
+                }
+                if !self.b.input.window_closed(w.0) { return Err(format!("{done} closed. Check for a save prompt.")); }
+                if front == Some(w.0) {
+                    front = self.b.input.focused_window();
+                    if done+1 < list.len() && !list[done+1..].iter().any(|next| Some(next.0)==front) {
+                        return Err(format!("{} closed. Focus changed.",done+1));
+                    }
+                }
+            }
+            return Ok(json!({"via":"window-close","verified":true}));
+        }
+        if let Some((window, mut before, spec)) = tabs {
+            let ids = resolve_tabs(&before, &spec)?;
+            for (done, id) in ids.iter().enumerate() {
+                let changed = format!("{done} closed. Tab or focus changed. Check before retrying.");
+                let mut live = self.approval_target(false).map_err(|_| changed.clone())?;
+                if live.window != window || live.tabs != before || self.voice_pending() || self.approval_interrupted()? {
+                    return Err(changed);
+                }
+                if !before.iter().any(|t| t.1 && t.2 == *id) {
+                    self.b.ax.select_tab(id)?;
+                    std::thread::sleep(Duration::from_millis(120));
+                    live = self.approval_target(false).map_err(|_| changed.clone())?;
+                }
+                if live.window != window || !same_strip(&before, &live.tabs)
+                    || resolve_tabs(&live.tabs, "")? != [id.clone()] || self.approval_interrupted()?
+                    || self.voice_pending() || self.b.input.focused_window() != Some(window) { return Err(changed); }
+                self.b.input.post(&events, self.cfg.mode, Some(live.process))?;
+                before.retain(|t| t.2 != *id);
+                let mut confirmed = false;
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if before.is_empty() && self.b.input.window_closed(window) { confirmed = true; break; }
+                    if self.b.input.focused_window() != Some(window) { break; }
+                    if let Ok(after) = self.approval_target(false) {
+                        if !before.is_empty() && same_strip(&before, &after.tabs) {
+                            before = after.tabs;
+                            confirmed = true;
+                            break;
+                        }
+                        if after.tabs.iter().any(|t| t.2 == *id && t.1) { continue; }
+                        if !after.tabs.is_empty() { break; }
+                    }
+                }
+                if !confirmed { return Err(format!("{done} verified. Check for a save prompt. No retry.")); }
+            }
+            return Ok(json!({"via":"tab-close","verified":true}));
+        }
+        match self.b.input.post(&events, self.cfg.mode, target.or(verified.map(|v| v.1))) {
+            Ok(via) => {
+                if let Some(hwnd) = closing {
+                    for _ in 0..20 {
+                        if self.b.input.window_closed(hwnd) { return Ok(json!({ "via": via, "verified": true })); }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    return Err("Close unverified. Check for a save dialog. No retry.".into());
+                }
+                Ok(json!({ "via": via }))
+            },
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
                 // the agent still holds before reporting the failure.
@@ -1051,7 +1284,7 @@ impl<T: Transport> Client<T> {
         use safety::UserEventKind::*;
         if let Some(monitor) = &mut self.monitor {
             for e in monitor() {
-                if matches!(e.kind, Stop | KeyDown { .. } | MouseDown | Scroll) {
+                if matches!(e.kind, Stop) || (e.tag != safety::EVENT_TAG && matches!(e.kind, KeyDown { .. } | MouseDown | Scroll)) {
                     self.on_user_event(e)?;
                     return Ok(true);
                 }
@@ -1285,4 +1518,140 @@ mod tests {
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
     }
+}
+
+const FOCUS_CHANGED: &str = "off_target_window: foreground changed since the frame";
+
+pub(crate) fn replan_error(error: Option<&str>) -> bool {
+    matches!(error, Some("stale_target" | FOCUS_CHANGED))
+}
+
+type Tab = (String, bool, Vec<i32>);
+type Window = (usize, TargetBinding, String, String);
+
+fn action_spec(summary: &str) -> (&str, &str) {
+    let text = summary.strip_prefix("Verify: ").unwrap_or_default();
+    text.split_once(' ').unwrap_or((text, ""))
+}
+
+fn same_request(a: &ApprovalTarget, b: &ApprovalTarget, kind: &str) -> bool {
+    if a.window != b.window || a.process != b.process || a.title != b.title { return false; }
+    match kind {
+        "tab" => a.tabs == b.tabs,
+        "window" => a.tabs == b.tabs && a.selection == b.selection,
+        "recycle" => a.selection == b.selection && a.controls == b.controls,
+        _ => a == b,
+    }
+}
+
+fn resolve_windows(list: &[Window], spec: &str) -> Result<Vec<Window>, &'static str> {
+    let mut result = vec![];
+    let all = spec.starts_with("app ");
+    let names = spec.strip_prefix("name ").or_else(|| spec.strip_prefix("app ")).ok_or("Name a window.")?;
+    for name in names.split('|') {
+        let app = match name { "google chrome" => "chrome", "microsoft edge" | "edge" => "msedge",
+            "calculator" => "calculatorapp", "file explorer" => "explorer", _ => name };
+        let mut found = list.iter().filter(|w| w.3 == app || (!all && w.2.to_lowercase() == name));
+        if all {
+            result.extend(found.cloned());
+            result.sort_by_key(|w| w.0);
+            if result.is_empty() { return Err("No matching app windows on this screen."); }
+            return Ok(result);
+        }
+        let item = found.next().ok_or("No matching window. Select it and say close this window.")?;
+        if found.next().is_some() || result.contains(item) { return Err("Multiple matches. Select one window first."); }
+        result.push(item.clone());
+    }
+    Ok(result)
+}
+
+fn same_strip(a: &[Tab], b: &[Tab]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x,y)| x.2 == y.2 && x.0 == y.0)
+}
+
+fn resolve_tabs(tabs: &[Tab], spec: &str) -> Result<Vec<Vec<i32>>, &'static str> {
+    let current = tabs.iter().position(|t| t.1).ok_or("Select a browser tab first.")?;
+    if tabs.iter().filter(|t| t.1).count() != 1 || tabs.iter().enumerate().any(|(i,t)|
+        t.2.is_empty() || tabs[..i].iter().any(|p| p.2 == t.2)) { return Err("Cannot identify the current tab."); }
+    let mut result = Vec::new();
+    if let Some(names) = spec.strip_prefix("name ") {
+        for name in names.split('|') {
+            let mut matches = tabs.iter().filter(|t| !name.is_empty() && t.0.to_lowercase().contains(name));
+            let found = matches.next().ok_or("No matching tab. Check the title.")?;
+            if matches.next().is_some() || result.contains(&found.2) { return Err("Multiple tabs match. Select one first."); }
+            result.push(found.2.clone());
+        }
+        return Ok(result);
+    }
+    let slice = match spec {
+        "" => &tabs[current..=current],
+        "all" => tabs,
+        "both" if tabs.len() == 2 => tabs,
+        _ => {
+            let error = "Specify which tabs to close.";
+            let (side, count) = spec.split_once(' ').ok_or(error)?;
+            let n = match count { "two" => 2, "three" => 3, "four" => 4, "five" => 5,
+                _ => count.parse::<usize>().map_err(|_| error)? };
+            if n == 0 || n > tabs.len() { return Err(error); }
+            match side {
+                "first" => &tabs[..n], "last" => &tabs[tabs.len()-n..],
+                "next" => tabs.get(current+1..current+1+n).ok_or(error)?,
+                _ => return Err(error),
+            }
+        }
+    };
+    Ok(slice.iter().rev().map(|t| t.2.clone()).collect())
+}
+
+#[test]
+fn tab_scope_uses_identity_and_verifies_whole_set() {
+    let mut t = vec![("Reviews".into(),true,vec![1])];
+    assert_eq!(resolve_tabs(&t,"").unwrap(), [vec![1]]);
+    t.push(("Reviews".into(),false,vec![2]));
+    assert!(resolve_tabs(&t,"name reviews").is_err());
+    assert_eq!(resolve_tabs(&t,"").unwrap(), [vec![1]]);
+    assert_eq!(resolve_tabs(&t,"last two").unwrap(), [vec![2],vec![1]]);
+    t[1].0 = "News".into();
+    assert_eq!(resolve_tabs(&t,"name news").unwrap(), [vec![2]]);
+    assert!(resolve_tabs(&t,"name news|missing").is_err());
+    assert!(!same_strip(&t, &t[..1]));
+}
+
+#[test]
+fn verified_batch_ignores_own_keys_but_stops_on_user_input() {
+    let (transport, _brain) = crate::transport::mem_pair();
+    let (backends, _) = crate::fakes::backends(None);
+    let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+    for tag in [safety::EVENT_TAG, 0] {
+        c.set_user_monitor(Box::new(move || vec![UserEvent {
+            tag, kind: safety::UserEventKind::KeyDown { escape:false }, t:1.,
+        }]));
+        assert_eq!(c.approval_interrupted().unwrap(), tag == 0);
+    }
+}
+
+#[test]
+fn named_windows_require_unique_targets_or_explicit_all() {
+    let owner = TargetBinding { pid:3, start_time:1 };
+    let windows = vec![(4, owner, "A".into(), "chrome".into()), (5,owner,"B".into(),"chrome".into())];
+    assert!(resolve_windows(&windows,"name chrome").is_err());
+    assert_eq!(resolve_windows(&windows,"app chrome").unwrap(),windows);
+    assert_eq!(resolve_windows(&windows,"name b").unwrap(), windows[1..]);
+    assert!(resolve_windows(&windows,"name a|missing").is_err());
+}
+
+#[test]
+fn user_takeover_cancels_replanning_before_input() {
+    let (transport, _brain) = crate::transport::mem_pair();
+    let mut cfg = ClientConfig::new("test");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, transport, crate::fakes::backends(None).0);
+    let cmd: WireCommand = serde_json::from_value(
+        json!({"cmd_id":"retry","line":"press ctrl+l","frame_seq":1,"mode":"drive"}),
+    ).unwrap();
+    c.request_epoch = 1;
+    assert!(!c.settle_for_replan(&cmd));
+    c.awaiting_replan = true;
+    assert!(c.run(&cmd).unwrap_err().contains("User input during recovery"));
 }

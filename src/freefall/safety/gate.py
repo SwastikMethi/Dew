@@ -1823,6 +1823,7 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    safety_rule: str = ""  # local diagnostics only
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1852,6 +1853,115 @@ def risk_answer(answers, name: str) -> Answer | None:
         if getattr(a, "name", None) == name:
             return a
     return None
+
+
+def terra_words(text: str) -> str:
+    """Normalize a copy only. Never rewrite a transcript, filename or typed payload."""
+    words = text.casefold().strip().rstrip(".!?।")
+    translations = {
+        "बंद": "close", "बन्द": "close", "band": "close", "बंदकरो": "close",
+        "टैब": "tab", "विंडो": "window", "विन्डो": "window",
+        "फाइल": "file", "फ़ाइल": "file", "हटा": "delete", "हटाओ": "delete",
+        "hata": "delete", "hatao": "delete", "डिलीट": "delete",
+        "भेज": "send", "भेजो": "send", "bhej": "send", "bhejo": "send",
+        "बदलो": "replace", "रिप्लेस": "replace", "सेव": "save",
+        "मत": "not", "नहीं": "not", "नही": "not", "ना": "not",
+        "इस": "this", "यह": "this", "ये": "this", "ye": "this",
+        "अभी": "now", "अब": "now", "ab": "now", "abhi": "now",
+        "को": "ko", "करो": "karo", "करों": "karo", "कर": "kar", "दो": "do",
+    }
+    return " ".join(translations.get(w, w) for w in re.split(r"[\s,।!?;:.]+", words)).strip()
+
+
+def everyday_action(text: str) -> str | None:
+    if "\n" in text or "\r" in text:
+        return None
+    task = terra_words(text)
+    if re.fullmatch(r"(?:please )?(?:press )?alt(?:[ +]| plus )f4", task):
+        return "window"
+    if re.fullmatch(r"(?:please )?(?:press )?ctrl(?:[ +]| plus )w", task):
+        return "tab"
+    for scope, verb in (("tab", "close"), ("window", "close"), ("file", "(?:delete|recycle|trash|remove)")):
+        target = rf"(?:(?:this|the|current|active|selected|is|iss|yeh) ){{0,2}}{scope}"
+        if re.fullmatch(rf"(?:please |now )?(?:{verb} {target}|{target} (?:ko )?{verb}(?: karo| kar do| do)?)(?: please| now)?", task):
+            return scope
+    if task in ("delete karo", "delete kar do", "delete do", "delete the selection", "move the selected file to the recycle bin"):
+        return "file"
+    return None
+
+
+def bar_target(text: str) -> tuple[str, str]:
+    """Only complete, single-purpose bar requests. Names are data, never commands."""
+    simple = everyday_action(text)
+    if simple:
+        return simple, ""
+    if not text.isprintable() or len(text) > 240:
+        return "", ""
+    raw = text.strip().rstrip(".!।").casefold()
+    words = " ".join(terra_words(w) if "." not in w else w for w in raw.split())
+    if not re.search(r"\b(close|quit|delete|trash|remove|recycle)\b", words):
+        return "", ""
+    if re.search(r"\b(permanent(?:ly)?|shift|hamesha|overwrite|send|save)\b|हमेशा|स्थायी", words):
+        return "", ""
+    if re.search(r"\b(don['’]?t|not|never|cancel|stop|mat|nahi|nahin|na|no|without|unless|except|instead|maybe|if|or)\b|मत|नहीं|नही|[?;]", raw+" "+words):
+        return "clarify", ""
+    words = re.sub(r"^(?:please |now )| (?:please|now)$", "", words)
+    words = re.sub(r"^(?:switch|go) to (.+? tabs?) and close (?:it|them)$", r"close \1", words)
+    words = re.sub(r"^move (.+) to (?:the )?recycle bin$", r"recycle \1", words)
+    words = words.replace("टैब्स", "tabs").replace("फोल्डर", "folder").replace("फ़ोल्डर", "folder")
+    words = words.replace(" और ", " and ").replace(" aur ", " and ").replace("सभी ", "all ").replace("saare ", "all ")
+    verbs = r"(close|quit|delete|trash|remove|recycle)"
+    m = re.fullmatch(verbs+r" (.+)", words)
+    if not m:
+        m = re.fullmatch(r"(.+?) (?:ko )?"+verbs+r"(?: karo| kar do| do)?", words)
+        if not m:
+            return "", ""
+        target, verb = m.groups()
+    else:
+        verb, target = m.groups()
+    target = target.removeprefix("the ")
+    if re.search(r"\b(and (?:then |close |open |delete |send )|then|except|everything|other|remaining|unsaved)\b", target):
+        return "clarify", ""
+    if verb in ("close", "quit"):
+        scope = "tab" if re.search(r"\btabs?\b", target) else "window"
+        noun = "tabs?" if scope == "tab" else "(?:apps?|windows?)"
+    else:
+        scope, noun = "file", "(?:files?|folders?|items?|selection)"
+    if scope == "file" and re.fullmatch(r"(?:these|selected|these selected|all selected|चयनित) (?:files and folders|"+noun+r")", target):
+        if target.endswith("folder"):
+            return scope, "folder"
+        if target.endswith("files and folders") or target.endswith(("items", "selection")):
+            return scope, "selected"
+        if target.endswith("files"):
+            return scope, "files"
+        if target.endswith("folders"):
+            return scope, "folders"
+        return scope, "one"
+    if scope == "tab" and re.fullmatch(r"(?:all|both) tabs", target):
+        return scope, target.split()[0]
+    if scope == "tab":
+        if target in ("first tab", "last tab", "next tab"):
+            return scope, target.split()[0] + " 1"
+        count = re.fullmatch(r"(first|last|next) (two|three|four|five|[1-9]\d?) tabs?", target)
+        if count:
+            return scope, " ".join(count.groups())
+    if target in ("this app", "app", "current app", "active app"):
+        return ("window", "") if scope == "window" else ("clarify", "")
+    if scope == "file" and target in ("folder", "this folder", "selected folder"):
+        return scope, "folder"
+    if scope == "window" and (app := re.fullmatch(r"all ([\w .-]+) windows", target)):
+        return scope, "app " + app[1]
+    name = re.sub(r"^(?:"+noun+r")(?: named| called)? | "+noun+r"$", "", target)
+    if name == target and scope == "file" and "." not in name:
+        return "clarify", ""
+    if not name or re.search(r"\b(this|it|them|that|those|these|active|current|selected|all|both|some|last|next|first|one|two|three|tabs?|windows?|folders?|files?|apps?|selection|bin)\b", name):
+        return "clarify", ""
+    names = [n.strip('" ') for n in name.split(" and ")]
+    if any(not re.fullmatch(r"[\w][\w .()+\-\u0900-\u097f]*", n) or n.isdecimal() for n in names):
+        return "clarify", ""
+    if scope == "file" and (kind := re.match(r"(folder|file)s? ", target)):
+        return scope, kind[1] + "-name " + "|".join(names)
+    return scope, "name " + "|".join(names)
 
 
 class SafetyGate:
@@ -2241,15 +2351,16 @@ class SafetyGate:
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
 
+    bar_scope: tuple[str, str] | None = None
     terra_request: str | None = None
 
     def terra_action(self, cmd, v):
-        """Only a current, explicit request can reach the bar's spoken check."""
+        """Require a current, explicit request before checking the target or asking by voice."""
         if cmd.verb not in ("press", "hold", "release", "click", "double", "drag", "el_press", "type", "el_type"):
             return None
         keys = self.keys_down(cmd)
         label = v.reason if v.reason.startswith(("target is ", "the focused element is ")) else ""
-        task = self.terra_request.casefold()
+        task = terra_words(self.terra_request)
         label = label.removesuffix(", where Return may send")
         if any(c <= keys for c in self.system_combos) or re.search(
             r"\b(shut ?down|restart|uninstall|end task|kill process|taskkill|format disk)\b", label + " " + task, re.I
@@ -2291,14 +2402,50 @@ class SafetyGate:
             ("close", r"close|quit|exit|dismiss"), ("delete", r"delete|trash|remove|recycle"),
             ("overwrite", r"overwrite|replace|save"), ("send", r"send|submit|post"),
         ) if re.fullmatch(p, action))
-        if verb == "close" and re.fullmatch(r"(?:please )?(?:press )?(?:alt[ +]f4|ctrl[ +](?:w|f4))[.!]?", task):
+        close_summary = "Close the named target"
+        if verb == "close":
+            window = "option" in keys or bool(re.search(r"\bwindow\b", label, re.I))
+            tab = ("control" in keys and bool({"w", "f4"} & keys)) or bool(re.search(r"\btab\b", label, re.I))
+            if (window and re.search(r"\btab\b", task)) or (tab and re.search(r"\bwindow\b", task)):
+                return Verdict("deny", "clarify whether to close the window or the tab")
+            if window:
+                close_summary = "Close the active window"
+            elif tab:
+                close_summary = "Close the current tab or document"
+            elif "q" in keys:
+                return Verdict("deny", "select one window to close")
+        if verb == "close" and re.fullmatch(r"(?:please )?(?:press )?(?:alt(?:[ +]| plus )f4|ctrl(?:[ +]| plus )(?:w|f4))[.!]?", task):
             task = "close"
-        if (not re.search(r"\b(?:" + pattern + r")\b", task)
-                or re.search(r"\b(don['’]?t|not|never|cancel|stop)\b", task)
-                or cmd.verb in ("hold", "double", "drag", "type", "el_type")
-                or cmd.args.get("count", 1) != 1 or self.held_keys()):
-            return Verdict("deny", "clarify one explicit action and target")
-        consequence = {"close": "Close the active window" if "option" in keys or "window" in task else "Close the current tab or document",
+        if self.bar_scope and cmd.verb == "press" and not self.mouse_held() and not self.held_keys() and cmd.args.get("count", 1) == 1:
+            scope, _ = self.bar_scope
+            expected = {"window": {"option", "f4"}, "tab": {"control", "w"}, "file": {"forwarddelete"}}
+            if scope in expected and keys == expected[scope] and self.bar_scope == bar_target(self.terra_request):
+                return Verdict("confirm", "Verify: " + ("recycle" if scope == "file" else scope))
+            return Verdict("deny", "Action differs from the requested target")
+        missing_action = not re.search(r"\b(?:" + pattern + r")\b", task)
+        ambiguous_request = bool(re.search(r"\b(don['’]?t|not|never|cancel|stop|mat|nahi|nahin|na|dont|no|without|unless|except|instead|maybe|if|or|and)\b", task))
+        unsupported_action = cmd.verb in ("hold", "double", "drag", "type", "el_type")
+        multiple_or_held = cmd.args.get("count", 1) != 1 or bool(self.held_keys())
+        if missing_action or ambiguous_request or unsupported_action or multiple_or_held:
+            rules = [name for matched, name in ((missing_action, "requested_action_missing"),
+                     (ambiguous_request, "ambiguous_or_negated_request"),
+                     (unsupported_action, "unsupported_action_form"),
+                     (multiple_or_held, "multiple_or_held_input")) if matched]
+            return Verdict("deny", "clarify one explicit action and target", safety_rule=",".join(rules))
+        scope = everyday_action(self.terra_request)
+        if cmd.verb == "press" and not self.mouse_held():
+            if verb == "close" and ((scope == "window" and keys == {"option", "f4"})
+                                    or (scope == "tab" and keys == {"control", "w"})):
+                return Verdict("confirm", "Verify: " + scope)
+            if verb == "delete" and scope == "file" and keys == {"forwarddelete"}:
+                return Verdict("confirm", "Verify: recycle")
+        if verb == "delete" and "shift" in keys and not re.search(
+            r"\b(permanent(?:ly)?|shift[ +]delete|hamesha)\b|हमेशा|स्थायी", task
+        ):
+            return Verdict("deny", "permanent deletion requires an explicit permanent request")
+        if verb == "delete" and "shift" not in keys:
+            return Verdict("deny", "select one file in Explorer and ask to recycle it")
+        consequence = {"close": close_summary,
                        "delete": "Delete the selection permanently" if "shift" in keys else "Delete the selection",
                        "send": "Submit the form" if "submit" in task else "Send the message",
                        "overwrite": "Overwrite the current document"}[verb]
@@ -2326,7 +2473,7 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if self.terra_request is not None and v.action != "deny":
-            if v.reason.startswith("Voice: "):
+            if v.reason.startswith(("Voice: ", "Verify: ")):
                 return v
             action = self.terra_action(cmd, v)
             if action:

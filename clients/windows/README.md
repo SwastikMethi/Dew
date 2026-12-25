@@ -89,11 +89,69 @@ reply aloud. These commands do not start Live mode. For eligible Background
 tasks, `/save NAME` stores the steps and request in
 `~/.freefall/windows-routines.json`. Use `run NAME` in the same app.
 
-For the portable build alongside this checkout, run `scripts/setup_windows_parakeet.ps1`
-once. It places dependencies in `Freefall-Terra/voice-runtime` and verified weights
-in `voice-models/parakeet-v3`. Check `%USERPROFILE%\.freefall\voice.log` for
-`device=gpu` or `fallback=cpu`. To roll back this deployment, close Freefall
-and restore `bin/pre-parakeet.exe` over `bin/freefall-windows.exe`.
+### Terra bar with local speech
+
+Build from the Dew root with Cargo. Use an isolated portable folder with an embedded Python 3.13 brain, its dependencies and the shared voice-runtime. Point the embedded Python path at this checkout's src folder. Verify freefall.__file__ before launching. The paths below are examples for a prepared development machine.
+
+~~~powershell
+cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
+./scripts/setup_windows_stt.ps1 -Portable ../Dew-local -Trial ../terra-asr-trial -Model turbo
+./scripts/setup_windows_stt.ps1 -Portable ../Dew-local -Trial ../terra-asr-trial -Model shunya
+./scripts/setup_windows_tts.ps1 -Bundle ../Dew-local -Libra
+~~~
+
+Place the built executable under the portable bin directory. Run it with --bar and FREEFALL_TERRA_PORTABLE=1. Keep planner credentials outside Git.
+
+Use Python 3.12 for Libra. Pass -InstallerPython with its executable path if needed. The embedded STT worker continues using Python 3.13.
+Start only one copy of the new bar. The speech menu offers Whisper Large V3 Turbo
+(default) and Shunya. Switch between tasks. The choice is remembered in
+%LOCALAPPDATA%\Freefall\terra-stt. A warm worker does not open the mic.
+Use /talk for speech and interruption with echo control. Local Libra speaks
+short phrases with Hindi in Devanagari, while the bar shows Roman text.
+The planner still receives the same task and screen context as before.
+
+Desktop Drive checks the active window or selected tab before closing it.
+An explicit request may close the last tab. Verified local selections can include files and folders. Network paths, reparse points, system files,
+uncertain selections and unsupported volumes stop the action. Leave Windows
+save prompts to the user. Permanent deletion, sending, submitting and overwriting
+still require a fresh spoken answer such as “Yes, go ahead” or “No”.
+
+To reproduce the local rendering benchmark, add --libra --passes 20 to the
+Turbo or Shunya benchmark below. On the 4 GiB RTX 3050 Ti, short English,
+Hindi and mixed phrases took 621/617/714 ms at p95 with Turbo and
+626/610/726 ms with Shunya. These are synthesis times before playback.
+Peak sampled dedicated usage across ten switches and concurrent renders was
+2918 MiB. Standalone idle usage was 2565 MiB with Turbo and 2533 MiB
+with Shunya. Running a separate benchmark worker alongside the bar reached
+3918 MiB. In 20 mixed-language trials with muted device output, p95 was
+797 ms to the first buffer and 31 ms from cancellation to acknowledgement.
+These timings exclude the planner, microphone detection and audible output.
+Synthetic or recorded input does not measure room echo or pronunciation.
+### Prepared recognition assets
+
+The Shunya option expects a local `shunya-ct` export of
+[Zero STT Hinglish](https://huggingface.co/shunyalabs/zero-stt-hinglish)
+and a trusted Python 3.13 `runtime` with faster-whisper 1.2.1, CTranslate2
+4.9.4 and tokenizers 0.22.2. It reuses the portable CUDA and ONNX libraries.
+Keep models and private recordings outside Git.
+
+In /talk, Roman Hinglish previews can change. The bar uses approximate
+spelling for display. Only original final words reach the selected planner.
+Protected actions require fresh spoken approval.
+
+```powershell
+$python = "../Dew-local/brain/python/python.exe"
+& $python -B scripts/bench_windows_parakeet.py --portable ../Dew-local --model shunya --replay --clips ../terra-asr-trial/clips
+```
+
+To add [Turbo](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo/tree/0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf),
+place the pinned model and JSON files in ../terra-asr-trial/turbo-ct before setup. Select the model in the bar.
+
+Use mono 16 kHz PCM16 WAVs. For direct timings omit `--replay`. Use
+`--model parakeet` for the baseline. Use `--manifest tests/fixtures/voice-bench/windows-stt.csv` to list missing
+cases and match file stems to case IDs. Review targets and negation manually.
+The benchmark prints transcripts locally. Replay measures worker events from
+detected onset and clip end, excluding UI rendering and planner latency.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`

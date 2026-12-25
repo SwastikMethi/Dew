@@ -204,6 +204,39 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
+// UIA runtime IDs survive renames and disambiguate duplicate titles.
+fn runtime_id(e: &IUIAutomationElement) -> Option<Vec<i32>> {
+    use windows::Win32::System::Ole::*;
+    unsafe {
+        let array = e.GetRuntimeId().ok()?;
+        if array.is_null() { return None; }
+        let result = (|| {
+            if SafeArrayGetDim(array) != 1 || SafeArrayGetElemsize(array) != 4 { return None; }
+            let lo = SafeArrayGetLBound(array, 1).ok()?;
+            let hi = SafeArrayGetUBound(array, 1).ok()?;
+            if !(0..64).contains(&hi.checked_sub(lo)?) { return None; }
+            (lo..=hi).map(|index| {
+                let mut value = 0i32;
+                SafeArrayGetElement(array, &index, (&mut value as *mut i32).cast()).ok()?;
+                Some(value)
+            }).collect()
+        })();
+        let _ = SafeArrayDestroy(array);
+        result
+    }
+}
+
+fn has_dialog(node: &UiaElement) -> bool {
+    node.is_modal || node.is_dialog || node.children.iter().any(has_dialog)
+}
+
+fn strip_items(node: &UiaElement, items: &mut Vec<usize>) {
+    use windows::Win32::UI::Accessibility::*;
+    if node.control_type == UIA_DocumentControlTypeId.0 { return; }
+    if node.control_type == UIA_TabItemControlTypeId.0 { items.push(node.handle); return; }
+    for child in &node.children { strip_items(child, items); }
+}
+
 impl Accessibility for WinAx {
     fn guide(
         &self,
@@ -212,6 +245,31 @@ impl Accessibility for WinAx {
         target: TargetBinding,
     ) -> Result<Option<String>, String> {
         super::overlay::show(line, mapping, target, &self.last)
+    }
+
+    fn tabs(&self) -> Vec<(String, bool, Vec<i32>)> {
+        if self.last.len() != 1 || self.store.len() == MAX_NODES || has_dialog(&self.last[0]) { return vec![]; }
+        let mut items = Vec::new();
+        strip_items(&self.last[0], &mut items);
+        items.into_iter().map(|idx| unsafe {
+            let e = &self.store[idx];
+            if e.CachedIsPassword().ok()?.as_bool() { return None; }
+            Some((e.CachedName().ok()?.to_string(), cached_bool(e, UIA_SelectionItemIsSelectedPropertyId.0), runtime_id(e)?))
+        }).collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+
+    fn select_tab(&self, id: &[i32]) -> Result<(), &'static str> {
+        use windows::Win32::UI::Accessibility::*;
+        let mut items = Vec::new();
+        strip_items(self.last.first().ok_or("No browser strip.")?, &mut items);
+        for idx in items {
+            let e = &self.store[idx];
+            if runtime_id(e).as_deref() == Some(id) {
+                return unsafe { e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                    .and_then(|pattern| pattern.Select()) }.map_err(|_| "Cannot select that tab.");
+            }
+        }
+        Err("Tab changed. Retry.")
     }
 
     fn approval_selection(&self) -> Vec<(usize, bool, String)> {
@@ -337,4 +395,19 @@ impl Accessibility for WinAx {
         .map_err(err("act"))?;
         Ok(act.via())
     }
+}
+
+#[test]
+fn document_tabs_are_not_browser_tabs_and_dialogs_block_closing() {
+    use windows::Win32::UI::Accessibility::*;
+    let tab = |handle| UiaElement { handle, control_type:UIA_TabItemControlTypeId.0, ..Default::default() };
+    let mut root = UiaElement { children: vec![tab(1), UiaElement {
+        control_type:UIA_DocumentControlTypeId.0, children:vec![tab(3)], ..Default::default()
+    }], ..Default::default() };
+    let mut items = Vec::new();
+    strip_items(&root, &mut items);
+    assert_eq!(items, vec![1]);
+    assert!(!has_dialog(&root));
+    root.children[1].is_dialog = true;
+    assert!(has_dialog(&root));
 }

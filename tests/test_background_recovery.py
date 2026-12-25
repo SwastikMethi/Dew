@@ -480,10 +480,65 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
 
 def test_windows_drive_instructions_are_scoped():
     from freefall.brain.prompt import system_prompt
-    marker = 'open "Calculator"'
+    marker = "Cursor first."
     for platform in ("macos", "windows", "linux"):
         for guide in (True, False):
             for desktop in (True, False):
                 prompt = system_prompt(platform=platform, guide=guide, app_client=True, windows_desktop=desktop)
                 assert (marker in prompt) == (desktop and not guide and platform == "windows")
     assert marker not in system_prompt(platform="windows")
+
+
+@pytest.mark.parametrize("error", ["stale_target", "off_target_window: foreground changed since the frame"])
+def test_bar_replans_on_fresh_frame_even_when_pixels_match(monkeypatch, error):
+    from test_server import frame
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("FREEFALL_TERRA_PORTABLE", "1")
+    seen = []
+    planner(monkeypatch, [["press ctrl+l"], ["press ctrl+t"], ['done "verified"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "chatgpt:gpt-6.1-terra"
+            monkeypatch.setattr(s, "require_key", lambda *_: None)
+            await send(ws, "input.text.append", text="compare both exchange prices", terra_voice=True, source="typed")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, first, error)
+            await until(ws, "computer.label.updated", label="Refreshing view")
+            assert len(seen) == 1
+            await ws.send(frame(18))
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert second["seq"] == 18 and second["line"] == "press ctrl+t"
+            assert error in seen[1][1] and "unfinished request" in seen[1][1]
+            await ack(ws, second)
+            await ws.send(frame(19, "red"))
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(asyncio.wait_for(run(), 9))
+
+
+def test_bar_stops_after_five_replans(monkeypatch):
+    from test_server import frame
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("FREEFALL_TERRA_PORTABLE", "1")
+    seen = []
+    planner(monkeypatch, [["press ctrl+l"], ["press ctrl+t"], ["press ctrl+f"], ["press ctrl+a"], ["press ctrl+l"], ["press ctrl+t"]], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "chatgpt:gpt-6.1-terra"
+            monkeypatch.setattr(s, "require_key", lambda *_: None)
+            await send(ws, "input.text.append", text="compare prices", terra_voice=True, source="voice")
+            for attempt in range(6):
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                await refuse(ws, cmd, "stale_target")
+                if attempt < 5:
+                    await until(ws, "computer.label.updated", label="Refreshing view")
+                    await ws.send(frame(18 + attempt))
+            await until(ws, "task.updated", state="stopped")
+            assert len(seen) == 6
+
+    asyncio.run(asyncio.wait_for(run(), 10))

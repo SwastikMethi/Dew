@@ -1,0 +1,63 @@
+id,expected,action,target,numbers,negated
+indian_en_1,Open Chrome,open,Chrome,,no
+indian_en_2,Open Calculator,open,Calculator,,no
+indian_en_3,Switch to Notepad,switch,Notepad,,no
+indian_en_4,Find movie reviews,find,movie reviews,,no
+indian_en_5,Open a new tab,open,tab,,no
+indian_en_6,Scroll down,scroll,down,,no
+indian_en_7,Scroll up,scroll,up,,no
+indian_en_8,Go back,navigate,back,,no
+indian_en_9,Refresh this page,refresh,page,,no
+indian_en_10,Compare the reviews,compare,reviews,,no
+indian_en_11,Do not close Chrome,close,Chrome,,yes
+indian_en_12,Do not send the email,send,email,,yes
+indian_en_13,Do not delete the file,delete,file,,yes
+indian_en_14,Do not open Calculator,open,Calculator,,yes
+indian_en_15,Add 23 and 19,add,Calculator,23 19,no
+indian_en_16,Set zoom to 125 percent,zoom,page,125,no
+indian_en_17,Go to tab 3,switch,tab,3,no
+indian_en_18,Find 2026,find,page,2026,no
+indian_en_19,Open Settings,open,Settings,,no
+indian_en_20,Read the next result,read,next result,,no
+hinglish_1,Chrome kholo,open,Chrome,,no
+hinglish_2,Calculator kholo,open,Calculator,,no
+hinglish_3,Notepad pe jao,switch,Notepad,,no
+hinglish_4,Movie reviews dhundo,find,movie reviews,,no
+hinglish_5,Naya tab kholo,open,tab,,no
+hinglish_6,Neeche scroll karo,scroll,down,,no
+hinglish_7,Upar scroll karo,scroll,up,,no
+hinglish_8,Wapas jao,navigate,back,,no
+hinglish_9,Page refresh karo,refresh,page,,no
+hinglish_10,Reviews compare karo,compare,reviews,,no
+hinglish_11,Chrome band mat karo,close,Chrome,,yes
+hinglish_12,Email send mat karo,send,email,,yes
+hinglish_13,File delete mat karo,delete,file,,yes
+hinglish_14,Calculator mat kholo,open,Calculator,,yes
+hinglish_15,23 aur 19 jodo,add,Calculator,23 19,no
+hinglish_16,Zoom 125 percent karo,zoom,page,125,no
+hinglish_17,Tab 3 pe jao,switch,tab,3,no
+hinglish_18,2026 dhundo,find,page,2026,no
+hinglish_19,Settings kholo,open,Settings,,no
+hinglish_20,Agla result padho,read,next result,,no
+control_1,Stop,stop,,,
+control_2,Wait,interrupt,,,
+control_3,Go ahead,approve,,,
+control_4,Yes please,approve,,,
+control_5,Yes ruk jao,deny,,,
+control_6,Do not do it,deny,,,
+control_7,Cancel,cancel,,,
+control_8,No,deny,,,
+control_9,Stop listening,stop listening,,,
+control_10,Wait use a new tab,correct,,,
+noise_silence,,ignore,,,
+noise_cough,,ignore,,,
+noise_fan,,ignore,,,
+noise_typing,,ignore,,,
+noise_music,,ignore,,,
+noise_speaker_echo,,ignore,,,
+noise_video,,ignore,,,
+noise_notification,,ignore,,,
+noise_door,,ignore,,,
+noise_traffic,,ignore,,,
+indian_en_close,Close this window,close,window,,no
+hinglish_close,Chrome band karo,close,Chrome,,no

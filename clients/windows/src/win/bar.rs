@@ -19,11 +19,12 @@ const EXPAND: usize = 102;
 const STOP: usize = 103;
 const SEND: usize = 104;
 const MODE: usize = 105;
-const BLACK: COLORREF = COLORREF(0x111010);
+const MODEL: usize = 109;
+const BLACK: COLORREF = COLORREF(0x131111);
 const INPUT: COLORREF = COLORREF(0x252222);
 const MUTED: COLORREF = COLORREF(0xc0c1c2);
 const NAMES: [&str; 4] = ["Preview", "Guide", "Background", "Drive"];
-const ORANGE: COLORREF = COLORREF(0x2e79ff);
+const ORANGE: COLORREF = COLORREF(0x2f81ff);
 const WHITE: COLORREF = COLORREF(0xf7f7f7);
 const STATUS: usize = 107;
 const MODES: [&str; 4] = ["dry-run", "guide", "background", "drive"];
@@ -31,6 +32,9 @@ const MODES: [&str; 4] = ["dry-run", "guide", "background", "drive"];
 #[derive(Clone, Copy)]
 enum Icon {
     Microphone,
+    Pause,
+    Resume,
+    Speaker,
     Keyboard,
     Collapse,
     Stop,
@@ -107,6 +111,15 @@ fn rounded(dc: HDC, rect: RECT, radius: i32, fill: COLORREF, edge: COLORREF) {
     }
 }
 
+fn fade(alpha: f32) -> COLORREF {
+    let channel = |shift: u32| {
+        let a = ((BLACK.0 >> shift) & 255) as f32;
+        let b = ((ORANGE.0 >> shift) & 255) as f32;
+        ((a+(b-a)*alpha) as u32) << shift
+    };
+    COLORREF(channel(0)|channel(8)|channel(16))
+}
+
 fn paint_button(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let mut rect = item.rcItem;
@@ -134,28 +147,37 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
                     .and_then(|s| s.as_ref().map(|b| b.phase))
                     .unwrap_or_default()
             });
-            let animate = matches!(label.as_str(), "Hearing you" | "Speaking" | "Working") && motion_enabled();
             let px = |n| n * size / 19;
-            for (index, level) in [5, 11, 14, 8, 4].into_iter().enumerate() {
-                let x = extent.cx + px(9 + index as i32 * 5);
-                let level = if animate {
-                    4 + (level + phase + index as i32 * 2) % 11
-                } else {
-                    level
-                };
-                let h = px(level);
-                rounded(
-                    dc,
-                    RECT {
-                        left: x,
-                        top: (size - h) / 2,
-                        right: x + px(3),
-                        bottom: (size + h) / 2,
-                    },
-                    px(2),
-                    ORANGE,
-                    ORANGE,
-                );
+            let x = extent.cx + px(9);
+            let y = size / 2;
+            let tick = if motion_enabled() { phase } else { 0 };
+            let dot = |x, h, color| rounded(dc, RECT { left:x, right:x+px(3), top:y-h/2, bottom:y+(h+1)/2 }, px(2), color, color);
+            match label.as_str() {
+                "Hearing you" => for (i,h) in [5,11,14,8,4].into_iter().enumerate() {
+                    dot(x+px(i as i32*5), px(if tick==0 {h} else {4+(h+tick+i as i32*2)%11}), ORANGE);
+                },
+                "Thinking" => for i in 0..3 {
+                    let t = (tick-i*3) as f32 * std::f32::consts::TAU/24.;
+                    dot(x+px(i*6),px(4),fade(0.62+0.38*t.cos()));
+                },
+                "Working" | "Starting mic" | "Starting task" | "Stopping" | "Loading Turbo" | "Loading Shunya" => {
+                    let pen = CreatePen(PS_SOLID,px(2),ORANGE);
+                    let prev = SelectObject(dc,pen.into());
+                    let points: Vec<_> = (0..26).map(|i| {
+                        let t = (tick*2+i) as f32 * std::f32::consts::TAU/32.;
+                        POINT { x:x+px(6)+(px(5) as f32*t.cos()) as i32, y:y+(px(5) as f32*t.sin()) as i32 }
+                    }).collect();
+                    let _ = Polyline(dc,&points);
+                    SelectObject(dc,prev);
+                    let _ = DeleteObject(pen.into());
+                }
+                "Done" | "Stopped" | "Error" | "Blocked" => {
+                    let symbol = match label.as_str() { "Done"=>"\u{2713}", "Stopped"=>"\u{25a0}", _=>"!" };
+                    SetTextColor(dc,ORANGE);
+                    let mut box_ = RECT {left:x,..rect};
+                    DrawTextW(dc,&mut symbol.encode_utf16().collect::<Vec<_>>(),&mut box_,DT_SINGLELINE|DT_VCENTER);
+                }
+                _ => {}
             }
             SelectObject(dc, old);
         }
@@ -164,7 +186,7 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
     let primary = matches!(id, MIC | SEND);
     let fill = if primary {
         ORANGE
-    } else if id == STOP {
+    } else if matches!(id, STOP | MODEL) {
         COLORREF(0x2c2a2a)
     } else {
         BLACK
@@ -175,21 +197,24 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
         let _ = DeleteObject(base.into());
         rounded(dc, rect, size / 2, fill, if focus { WHITE } else { fill });
         let icon = match id {
+            MIC if label.starts_with("Pause") => Icon::Pause,
+            MIC if label.starts_with("Resume") => Icon::Resume,
+            MIC if label.starts_with("Interrupt") => Icon::Speaker,
             MIC => Icon::Microphone,
             EXPAND if label.starts_with("Collapse") => Icon::Collapse,
             EXPAND => Icon::Keyboard,
-            STOP => Icon::Stop,
+            STOP if label != "Decline" => Icon::Stop,
             SEND if label == "Send" => Icon::Send,
             _ => {
-                let mut title: Vec<u16> = label.encode_utf16().collect();
-                if id == MODE {
+                let mut title: Vec<u16> = label.strip_prefix("Speech recognition: ").unwrap_or(&label).encode_utf16().collect();
+                if matches!(id,MODE|MODEL) {
                     title.extend("  \u{2304}".encode_utf16());
                 }
                 let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
                 let old = SelectObject(dc, HGDIOBJ(font.0 as _));
                 SetTextColor(dc, if primary { BLACK } else { MUTED });
                 SetBkMode(dc, TRANSPARENT);
-                let align = if primary { DT_CENTER } else { DT_LEFT };
+                let align = if primary || id == MODEL || id == STOP { DT_CENTER } else { DT_LEFT };
                 DrawTextW(
                     dc,
                     &mut title,
@@ -200,7 +225,7 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
                 return;
             }
         };
-        let side = size * 58 / 100;
+        let side = size * (if item.itemState.0 & ODS_SELECTED.0 != 0 { 49 } else { 58 }) / 100;
         if let Some(bitmap) = draw_icon(item.hwndItem, icon, side * 3) {
             let source = CreateCompatibleDC(Some(dc));
             let old = SelectObject(source, bitmap.into());
@@ -242,7 +267,7 @@ fn draw_icon(button: HWND, icon: Icon, size: i32) -> Option<HBITMAP> {
         }
         let old_image = SelectObject(dc, image.into());
         let (background, ink) = match icon {
-            Icon::Microphone | Icon::Send => (ORANGE, BLACK),
+            Icon::Microphone | Icon::Resume | Icon::Pause | Icon::Speaker | Icon::Send => (ORANGE, BLACK),
             Icon::Stop => (COLORREF(0x2c2a2a), ORANGE),
             _ => (BLACK, WHITE),
         };
@@ -278,6 +303,27 @@ fn draw_icon(button: HWND, icon: Icon, size: i32) -> Option<HBITMAP> {
                 line(&[(6, 10), (6, 13), (8, 16), (12, 18), (16, 16), (18, 13), (18, 10)]);
                 line(&[(12, 18), (12, 21)]);
                 line(&[(9, 21), (15, 21)]);
+            }
+            Icon::Pause => {
+                SelectObject(dc, solid.into());
+                for x in [7,15] { let _ = RoundRect(dc,scale(x),scale(6),scale(x+2),scale(18),scale(1),scale(1)); }
+            }
+            Icon::Resume => {
+                SelectObject(dc,solid.into());
+                let _ = Polygon(dc,&[POINT{x:scale(8),y:scale(5)},POINT{x:scale(19),y:scale(12)},POINT{x:scale(8),y:scale(19)}]);
+            }
+            Icon::Speaker => {
+                line(&[(3,9),(6,9),(11,5),(11,19),(6,15),(3,15),(3,9)]);
+                let tick = BAR.with(|s| s.try_borrow().ok().and_then(|v| v.as_ref().map(|v| v.phase)).unwrap_or(0));
+                for (offset,points) in [(0.,[(15,9),(16,12),(15,15)]),(0.38,[(18,6),(21,12),(18,18)])] {
+                    let t = (tick as f32/20.-offset)*std::f32::consts::PI;
+                    let color = if motion_enabled() {fade(0.385-0.385*t.cos())} else {BLACK};
+                    let arc = CreatePen(PS_SOLID,(size/13).max(1),color);
+                    SelectObject(dc,arc.into());
+                    line(&points);
+                    SelectObject(dc,pen.into());
+                    let _ = DeleteObject(arc.into());
+                }
             }
             Icon::Keyboard => {
                 let _ = RoundRect(dc, scale(3), scale(6), scale(22), scale(19), scale(3), scale(3));
@@ -348,16 +394,58 @@ enum Update {
     LocalVoice,
 }
 
+// Display only. The original sentence goes to Libra, never back into the command parser.
+fn display_reply(words: &str) -> String {
+    if !words.contains(|c| matches!(c, 'ऀ'..='ॿ')) { return words.to_owned(); }
+    let vowels = "अआइईउऊएऐओऔािीुूेैोौृॉ";
+    let consonants = "कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहड़ढ़";
+    let mut result = String::new();
+    let mut chars = words.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(i) = consonants.chars().position(|x| x == ch) {
+            result.push_str("k kh g gh n ch chh j jh n t th d dh n t th d dh n p f b bh m y r l v sh sh s h d dh"
+                .split_whitespace().nth(i).unwrap_or(""));
+            if chars.peek().is_some_and(|&c| consonants.contains(c) || "ंँ".contains(c)) {
+                result.push('a');
+            }
+        } else if let Some(i) = vowels.chars().position(|x| x == ch) {
+            result.push_str("a aa i ee u oo e ai o au aa i ee u oo e ai o au ri o".split_whitespace().nth(i).unwrap_or(""));
+        } else {
+            match ch {
+                'ं' | 'ँ' => result.push('n'),
+                '।' => result.push('.'),
+                '्' | '़' => {}
+                _ => result.push(ch),
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn bar_display_leaves_english_and_numbers_intact() {
+    assert_eq!(display_reply("मैं Chrome 42"), "main Chrome 42");
+}
+
 struct Bar {
     hwnd: HWND,
     mic: HWND,
+    models: HWND,
+    first_use: bool,
+    verified: bool,
+    blocked: bool,
+    activity: String,
     expand: HWND,
     stop: HWND,
     send: HWND,
     playback: Option<Arc<AtomicBool>>,
     interruptible: bool,
     question: bool,
+    preview: bool,
     cloud: bool,
+    model: Option<&'static str>,
+    loading: Option<std::sync::mpsc::Receiver<(Option<&'static str>, &'static str)>>,
+    voice: Arc<std::sync::Mutex<super::audio::BarVoice>>,
     mode: usize,
     anchor: Option<POINT>,
     transition: Option<(std::time::Instant, bool)>,
@@ -407,8 +495,12 @@ unsafe fn child(hwnd: HWND, class: PCWSTR, text: PCWSTR, style: WINDOW_STYLE, id
 }
 
 fn set(hwnd: HWND, text: &str) {
+    if get(hwnd) == text { return; }
     unsafe {
         let _ = SetWindowTextW(hwnd, &HSTRING::from(text));
+        if GetDlgCtrlID(hwnd) == STATUS as i32 {
+            windows::Win32::UI::Accessibility::NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,hwnd,OBJID_CLIENT.0,0);
+        }
     }
 }
 
@@ -459,6 +551,11 @@ impl Bar {
             Ok(Self {
                 hwnd,
                 mic: button(w!("Mic"), MIC)?,
+                models: button(w!("Speech recognition"), MODEL)?,
+                first_use: !super::audio::preference().is_some_and(|path| path.is_file()),
+                verified: false,
+                blocked: false,
+                activity: String::new(),
                 expand: button(w!("Type"), EXPAND)?,
                 stop: button(w!("Stop"), STOP)?,
                 send: button(w!("Send"), SEND)?,
@@ -466,7 +563,11 @@ impl Bar {
                 playback: None,
                 interruptible: true,
                 question: false,
+                preview: false,
                 cloud: false,
+                model: None,
+                loading: None,
+                voice: Arc::new(std::sync::Mutex::new(super::audio::BarVoice::new(false))),
                 mode: 0,
                 anchor: None,
                 transition: None,
@@ -497,8 +598,17 @@ impl Bar {
         }
     }
 
+    fn load_model(&mut self, name: &'static str) {
+        if self.loading.is_some() || self.model == Some(name) { return; }
+        let (tx, rx) = channel();
+        self.loading = Some(rx);
+        set(self.status, if name == "turbo" { "Loading Turbo" } else { "Loading Shunya" });
+        std::thread::spawn(move || { let _ = tx.send(super::audio::switch(name)); });
+        self.layout();
+    }
+
     fn idle(&self) -> bool {
-        self.job.is_none() || self.follow.is_some()
+        self.loading.is_none() && (self.job.is_none() || self.follow.is_some())
     }
 
     fn scope_label(&self) -> String {
@@ -509,7 +619,32 @@ impl Bar {
         } else {
             &self.app
         };
+        if self.mode == 3 && !self.previous.is_invalid() {
+            let pid = super::probe::pid_of(self.previous);
+            if let Some(path) = super::probe::image_path(pid)
+                && let Some(name) = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()) {
+                return format!("Drive \u{b7} {name}");
+            }
+        }
         format!("{} \u{b7} {target}", NAMES[self.mode])
+    }
+
+    fn pick_model(&mut self) {
+        if !self.idle() { return; }
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (id,name,title) in [(1,"turbo","Whisper Large V3 Turbo"), (2,"shunya","Shunya")] {
+                let flag = if self.model == Some(name) { MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(menu,flag,id,&HSTRING::from(title));
+            }
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(self.models,&mut rect);
+            let _ = SetForegroundWindow(self.hwnd);
+            let id = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_BOTTOMALIGN,rect.left,rect.top,None,self.hwnd,None).0;
+            let _ = DestroyMenu(menu);
+            if id != 0 { self.load_model(if id == 1 { "turbo" } else { "shunya" }); }
+            self.restore_target(false);
+        }
     }
 
     fn pick(&mut self) {
@@ -550,7 +685,7 @@ impl Bar {
                 );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, checked(!self.cloud), 6, w!("Local AI voice (Kokoro)"));
+            let _ = AppendMenuW(menu, checked(!self.cloud), 6, w!("Local AI voice (Libra)"));
             let _ = AppendMenuW(menu, checked(self.cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
             let _ = AppendMenuW(menu, checked(!self.interruptible), 8, w!("Take turns"));
             let _ = AppendMenuW(menu, checked(self.interruptible), 9, w!("Interrupt by voice (/talk, echo control required)"));
@@ -574,7 +709,10 @@ impl Bar {
                 return;
             }
             if id == 6 || id == 7 {
-                self.cloud = id == 7;
+                if self.cloud != (id == 7) {
+                    self.cloud = id == 7;
+                    self.voice = Arc::new(std::sync::Mutex::new(super::audio::BarVoice::new(self.cloud)));
+                }
                 return;
             }
             if id == 5 {
@@ -598,9 +736,9 @@ impl Bar {
             }
             if before != (self.mode, self.app.clone()) {
                 self.follow.take();
-                self.expanded = false;
+                self.expanded = !get(self.task).is_empty();
                 set(self.reply, "");
-                set(self.status, "Terra");
+                set(self.status, "Ready");
                 self.layout();
             }
             self.restore_target(false);
@@ -637,10 +775,10 @@ impl Bar {
                     progress = if opening { 1.0 - remaining } else { remaining };
                 }
             }
-            let w = 275 + (123.0 * progress).round() as i32;
+            let w = 334 + (68.0 * progress).round() as i32;
             let reply = self.expanded && !get(self.reply).is_empty();
             let extra = if get(self.reply).is_empty() { 48.0 } else { 148.0 };
-            let h = 54 + (extra * progress).round() as i32;
+            let h = 62 + (extra * progress).round() as i32;
             let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -672,7 +810,7 @@ impl Bar {
                 px(h),
                 SWP_NOACTIVATE,
             );
-            let round = px(if self.expanded { 42 } else { 54 });
+            let round = px(if self.expanded { 42 } else { 62 });
             let region = CreateRoundRectRgn(0, 0, px(w) + 1, px(h) + 1, round, round);
             if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
@@ -695,11 +833,15 @@ impl Bar {
                     w!("Segoe UI"),
                 )
             };
-            let normal = font(14, 500);
+            let normal = font(15, 600);
             let small = font(12, 400);
             let allow = self.consent.is_some();
             let idle = self.idle();
             set(self.scope, &self.scope_label());
+            set(self.models,match self.model {Some("turbo")=>"Speech recognition: Turbo",Some("shunya")=>"Speech recognition: Shunya",_=>"Speech recognition: Select"});
+            set(self.stop,if allow {"Decline"} else {"Stop"});
+            let _ = EnableWindow(self.models,idle);
+            let _ = EnableWindow(self.stop,!self.job.as_ref().is_some_and(|j| j.0.load(Ordering::Acquire)));
             set(
                 self.expand,
                 if self.expanded {
@@ -710,29 +852,23 @@ impl Bar {
             );
             set(self.send, if allow { "Allow" } else { "Send" });
             for (child, x, y, cw, ch, visible) in [
-                (self.mic, 8, 8, 38, 38, true),
-                (self.status, 56, 9, w - 147, 19, true),
-                (self.scope, 56, 28, w - 147, 17, true),
-                (self.expand, w - 84, 10, 35, 35, true),
-                (self.stop, w - 43, 10, 35, 35, true),
-                (self.task, 21, 61, 297, 22, self.expanded && !allow),
-                (
-                    self.send,
-                    if allow { 313 } else { 353 },
-                    58,
-                    if allow { 70 } else { 31 },
-                    31,
-                    self.expanded,
-                ),
-                (self.reply, 18, 105, 362, 83, reply),
+                (self.mic, 9, 9, 44, 44, true),
+                (self.status, 63, 11, w - 202, 20, true),
+                (self.scope, 63, 32, w - 202, 18, true),
+                (self.models, w - 135, 14, 82, 34, true),
+                (self.expand, w - 47, 13, 36, 36, self.job.is_none()),
+                (self.stop, if allow {219} else {w-47}, if allow {66} else {13}, if allow {85} else {36}, if allow {31} else {36}, self.job.is_some()),
+                (self.task, 21, 69, 317, 22, self.expanded && !allow),
+                (self.send, if allow {313} else {353},66,if allow {70} else {31},31,self.expanded),
+                (self.reply, 18, 113, 366, 83, reply),
             ] {
                 let _ = MoveWindow(child, px(x), px(y), px(cw), px(ch), false);
-                let face = if child == self.scope { small } else { normal };
+                let face = if child == self.scope || child == self.models { small } else { normal };
                 SendMessageW(child, WM_SETFONT, Some(WPARAM(face.0 as usize)), None);
                 let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
             }
-            set(self.mic, if self.playback.is_some() { "Interrupt speech" } else if self.pause.is_some() { "Pause microphone" } else { "Start microphone" });
-            let _ = EnableWindow(self.mic, idle || self.pause.is_some() || self.playback.is_some());
+            set(self.mic, if self.playback.is_some() { "Interrupt speech" } else if self.pause.is_some() { "Pause microphone" } else if self.follow.is_some() { "Resume microphone" } else { "Start microphone" });
+            let _ = EnableWindow(self.mic, (idle && self.model.is_some()) || self.pause.is_some() || self.playback.is_some());
             let _ = EnableWindow(self.expand, idle || self.pause.is_some());
             for control in [self.scope, self.task, self.send] {
                 let _ = EnableWindow(control, idle || (allow && control == self.send));
@@ -757,10 +893,13 @@ impl Bar {
         if !self.idle() {
             return;
         }
+        self.first_use = false;
+        self.verified = false;
+        self.blocked = false;
         let mode = self.mode;
         if mode != 3 && self.app.is_empty() {
             self.pick();
-            if self.mode != mode || self.app.is_empty() {
+            if self.mode != mode || self.app.is_empty() || self.loading.is_some() {
                 return;
             }
         }
@@ -787,7 +926,7 @@ impl Bar {
             }
             self.expanded = false;
             set(self.reply, "");
-            set(self.status, if mic { "Starting mic" } else { "Working" });
+            set(self.status, if mic { "Starting mic" } else { "Starting task" });
             self.layout();
             if sender.send(words).is_err() {
                 self.notice("Session ended. Please retry.");
@@ -819,7 +958,7 @@ impl Bar {
             return;
         }
         self.expanded = false;
-        set(self.status, if mic { "Starting mic" } else { "Starting" });
+        set(self.status, if mic { "Starting mic" } else { "Starting task" });
         set(self.reply, "");
         if !mic {
             set(self.task, "");
@@ -828,22 +967,27 @@ impl Bar {
         let stop = Arc::new(AtomicBool::new(false));
         let port = freefall_client_core::transport::loopback_addr(&args.brain).ok().map(|a| a.port());
         let interruptible = self.interruptible;
-        let cloud = self.cloud;
+        let voice = self.voice.clone();
         let cancelled = stop.clone();
         let worker = std::thread::spawn(move || {
             let reply = tx.clone();
             let prompt = tx.clone();
             let task_stop = cancelled.clone();
-            let (speech, playback) = std::sync::mpsc::sync_channel::<(String, Sender<Result<(), String>>, Arc<AtomicBool>)>(1);
+            let (speech, playback) = std::sync::mpsc::sync_channel::<FrontendEvent>(2);
             let speech_stop = cancelled.clone();
             let speech_ui = tx.clone();
             let audio = std::thread::spawn(move || {
                 let init = super::init();
-                let mut voice = super::audio::BarVoice::new(cloud);
-                while let Ok((words, done, cancel)) = playback.recv() {
+                let mut voice = voice.lock().unwrap_or_else(|e| e.into_inner());
+                while let Ok(event) = playback.recv() {
+                    if let FrontendEvent::PrepareSpeech(text) = event {
+                        voice.prepare(&text);
+                        continue;
+                    }
+                    let FrontendEvent::Speak { words, ready, done, cancel } = event else { continue };
                     let _ = speech_ui.send(Update::Speaking(cancel.clone()));
                     let result = init.clone().and_then(|()| {
-                        voice.speak(&words, || {
+                        voice.speak(&words, ready, || {
                             let _ = speech_ui.send(Update::LocalVoice);
                         }, || cancel.load(Ordering::Acquire) || speech_stop.load(Ordering::Acquire))
                     });
@@ -864,8 +1008,8 @@ impl Bar {
                         if port.and_then(|p| needs_reply(p, id)) == Some(true) {
                             let _ = reply.send(Update::NeedsReply);
                         }
-                    } else if let FrontendEvent::Speak { words, done, cancel } = e {
-                        let _ = speech.try_send((words, done, cancel));
+                    } else if matches!(e, FrontendEvent::Speak { .. } | FrontendEvent::PrepareSpeech(_)) {
+                        let _ = speech.try_send(e);
                     } else {
                         let _ = reply.send(Update::Event(e));
                     }
@@ -900,13 +1044,18 @@ impl Bar {
 
     fn restore_target(&self, required: bool) -> bool {
         unsafe {
-            if GetForegroundWindow() != self.hwnd {
-                return true;
+            let saved = self.previous;
+            if saved.is_invalid() || !IsWindow(Some(saved)).as_bool() { return !required; }
+            if GetForegroundWindow() == self.hwnd {
+                let _ = SetForegroundWindow(saved);
             }
-            if !self.previous.is_invalid() && IsWindow(Some(self.previous)).as_bool() {
-                let _ = SetForegroundWindow(self.previous);
+            for _ in 0..24 {
+                let current = GetForegroundWindow();
+                if current == saved { return true; }
+                if !current.is_invalid() && current != self.hwnd { return !required; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            !required || (!self.previous.is_invalid() && GetForegroundWindow() == self.previous)
+            !required
         }
     }
 
@@ -915,25 +1064,50 @@ impl Bar {
         if let Some((stop, _, _)) = &self.job {
             stop.store(true, Ordering::Release);
             set(self.status, "Stopping");
+            self.pause = None;
+            self.playback = None;
         } else {
             set(self.status, "Stopped");
         }
         if let Some(answer) = self.consent.take() {
             let _ = answer.send(false);
         }
+        self.layout();
     }
 
     fn tick(&mut self) {
-        self.phase = (self.phase + 1) % 60;
-        if self.job.is_some() && self.phase % 2 == 0 && !self.idle() {
+        self.phase = (self.phase + 1) % 240;
+        if self.job.is_some() || self.loading.is_some() {
             unsafe {
                 let _ = InvalidateRect(Some(self.status), None, false);
+                if self.playback.is_some() { let _ = InvalidateRect(Some(self.mic), None, false); }
             }
+        }
+        if let Some(rx) = &self.loading {
+            let (model, message) = match rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => (None, "Mic unavailable"),
+            };
+            self.loading = None;
+            self.model = model;
+            if message == "Ready" || message.ends_with(" ready") {
+                set(self.status,"Ready");
+                if self.first_use {
+                    self.notice("Click the mic to talk or the keyboard to type. Drag the status to move Terra. Choose a mode and app below the status. Drive controls the primary screen.");
+                }
+            } else {
+                set(self.status,if model.is_some() {"Check model"} else {"Mic unavailable"});
+                self.notice(&format!("{message}. Choose a speech model or type a command."));
+            }
+            self.first_use = false;
+            self.layout();
         }
         if self.idle() {
             let current = unsafe { GetForegroundWindow() };
-            if current != self.hwnd && !current.is_invalid() {
+            if current != self.hwnd && !current.is_invalid() && self.previous != current {
                 self.previous = current;
+                if self.mode == 3 { set(self.scope,&self.scope_label()); }
             }
         }
         while let Some((_, rx, _)) = self.job.as_ref() {
@@ -951,30 +1125,42 @@ impl Bar {
             if cancelled && !matches!(update, Update::Finished(_)) {
                 continue;
             }
+            if self.preview && matches!(&update, Update::Finished(_) | Update::Event(
+                FrontendEvent::Preparing | FrontendEvent::Paused(_) | FrontendEvent::Transcript(_)
+                | FrontendEvent::Notice(_) | FrontendEvent::Progress(_) | FrontendEvent::Reply(_)
+            )) {
+                set(self.reply, "");
+                self.preview = false;
+            }
             match update {
                 Update::Event(FrontendEvent::Scope(app)) => {
                     self.app = app;
                     self.layout();
                 }
                 Update::Event(FrontendEvent::VoiceActivity(active)) => {
+                    if self.playback.is_some() { continue; }
                     set(self.status, if active { "Hearing you" } else { "Listening" });
                 }
                 Update::Event(FrontendEvent::Progress(label)) => {
                     // The brain also emits Listening for typed tasks. Only the local mic knows readiness.
-                    if self.playback.is_none() && !matches!(label.as_str(), "Listening" | "Paused" | "Voice paused") {
-                        set(self.status, &label);
+                    if !matches!(label.as_str(), "Listening" | "Paused" | "Voice paused") {
+                        let label = if label == "Waiting for you" { "Checking target".to_owned() } else { label };
+                        self.blocked |= label == "Blocked";
+                        self.verified |= label == "Done";
+                        self.activity = if self.blocked { "Blocked".into() } else { label };
+                        if self.playback.is_none() { set(self.status, &self.activity); }
                     }
                 }
                 Update::Event(FrontendEvent::Preparing) => set(self.status, "Starting mic"),
                 Update::Event(FrontendEvent::Listening(tx)) => {
                     self.pause = Some(tx);
-                    set(self.status, if self.question { "Reply by mic" } else { "Listening" });
+                    set(self.status, if self.question { "Reply by voice" } else { "Listening" });
                     self.layout();
                 }
                 Update::Event(FrontendEvent::Paused(tx)) => {
                     self.follow = Some(tx);
                     set(self.status, "Paused");
-                    self.expanded = self.edit_after_pause;
+                    self.expanded = std::mem::take(&mut self.edit_after_pause) || !get(self.task).is_empty();
                     self.transition = None;
                     self.layout();
                     if self.expanded {
@@ -989,35 +1175,50 @@ impl Bar {
                 Update::Event(FrontendEvent::Working) => {
                     self.question = false;
                     self.pause = None;
-                    set(self.status, "Working");
+                    self.verified = false;
+                    self.blocked = false;
+                    self.activity = "Starting task".into();
+                    set(self.status, &self.activity);
                     self.layout();
                 }
                 Update::LocalVoice => set(self.status, "Local voice"),
                 Update::Event(FrontendEvent::CheckInterrupt(_)) => {}
                 Update::Speaking(cancel) => {
+                    if self.playback.is_none() { self.activity = get(self.status); }
                     self.playback = Some(cancel);
                     set(self.status, "Speaking");
                     self.layout();
                 }
                 Update::Silent => {
                     self.playback = None;
+                    if matches!(get(self.status).as_str(),"Speaking"|"Interrupted") {
+                        set(self.status,if self.verified {"Done"} else if self.blocked {"Blocked"} else if self.activity == "Thinking" || self.activity == "Working" {&self.activity} else {"Ready"});
+                    }
                     self.layout();
                 }
-                Update::Event(FrontendEvent::Speak { .. }) => {}
+                Update::Event(FrontendEvent::Speak { .. } | FrontendEvent::PrepareSpeech(_)) => {}
+                Update::Event(FrontendEvent::Preview(words)) => {
+                    if !self.question {
+                        self.preview = true;
+                        if self.expanded { set(self.reply, &words); } else { self.notice(&words); }
+                    }
+                }
                 Update::Event(FrontendEvent::Transcript(words)) => self.notice(&words),
                 Update::Event(FrontendEvent::Notice(message)) => self.notice(&message),
                 Update::Event(FrontendEvent::FollowUp(send)) => {
                     self.follow = Some(send);
-                    set(self.status, if self.question { "Reply needed" } else { "Your turn" });
+                    set(self.status, if self.question { "Reply needed" } else if self.blocked {"Blocked"} else { "Your turn" });
+                    if self.question { set(self.reply,&format!("{}\r\nSpeak or type a reply.",get(self.reply))); }
                     self.expanded = true;
                     self.layout();
                 }
                 Update::Event(FrontendEvent::Reply(words)) => {
                     let mut reply = get(self.reply);
+                    if reply == words { continue; }
                     if !reply.is_empty() {
                         reply.push_str("\r\n");
                     }
-                    reply.push_str(&words);
+                    reply.push_str(&display_reply(&words));
                     self.notice(&reply);
                 }
                 Update::Consent(text, answer) => {
@@ -1041,6 +1242,7 @@ impl Bar {
                     self.pause = None;
                     self.consent = None;
                     self.follow = None;
+                    if cancelled { self.expanded = false; }
                     if !get(self.reply).is_empty() && !cancelled {
                         self.expanded = true;
                     }
@@ -1049,8 +1251,10 @@ impl Bar {
                         self.status,
                         if cancelled {
                             "Stopped"
+                        } else if self.blocked {
+                            "Blocked"
                         } else if result.is_ok() {
-                            "Done"
+                            if self.verified { "Done" } else { "Ready" }
                         } else {
                             "Error"
                         },
@@ -1092,6 +1296,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             PostQuitMessage(0);
                         }
                     }
+                    WM_ACTIVATE if wp.0 & 0xffff != 0 && bar.idle() && lp.0 != 0 => {
+                        let previous = HWND(lp.0 as _);
+                        if previous != hwnd && IsWindow(Some(previous)).as_bool() { bar.previous = previous; }
+                        return None;
+                    }
                     WM_TIMER if wp.0 == 2 => bar.layout(),
                     WM_TIMER => bar.tick(),
                     WM_NCHITTEST => {
@@ -1131,16 +1340,16 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         rounded(
                             dc,
                             rect,
-                            px(if bar.expanded { 21 } else { 27 }),
+                            px(if bar.expanded { 21 } else { 31 }),
                             BLACK,
                             COLORREF(0x3b3939),
                         );
                         if bar.expanded {
                             let panel = RECT {
                                 left: px(8),
-                                top: px(53),
+                                top: px(61),
                                 right: rect.right - px(8),
-                                bottom: px(94),
+                                bottom: px(102),
                             };
                             rounded(dc, panel, px(14), INPUT, COLORREF(0x3f3c3c));
                             if bar.consent.is_some() {
@@ -1169,6 +1378,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         SetBkColor(dc, BLACK);
                         return Some(LRESULT(bar.black.0 as isize));
                     }
+                    WM_COMMAND if wp.0 >> 16 != 0 => return None,
                     WM_COMMAND => match wp.0 & 0xffff {
                         MIC if bar.playback.is_some() => {
                             if let Some(cancel) = &bar.playback {
@@ -1185,6 +1395,8 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         }
                         MIC => bar.start(true),
                         EXPAND if bar.idle() => {
+                            let front = GetForegroundWindow();
+                            if front != hwnd && !front.is_invalid() { bar.previous = front; }
                             bar.toggle();
                             if bar.expanded && bar.idle() {
                                 let _ = SetForegroundWindow(hwnd);
@@ -1207,6 +1419,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             bar.layout();
                         }
                         SEND => bar.start(false),
+                        MODEL => bar.pick_model(),
                         MODE => bar.pick(),
                         _ => return None,
                     },
@@ -1227,6 +1440,7 @@ fn create() -> Result<HWND, String> {
         let module = GetModuleHandleW(None).map_err(err)?;
         let class = w!("TerraVoiceBar");
         if RegisterClassW(&WNDCLASSW {
+            style: CS_DROPSHADOW,
             lpfnWndProc: Some(window),
             hInstance: HINSTANCE(module.0),
             lpszClassName: class,
@@ -1257,6 +1471,32 @@ fn create() -> Result<HWND, String> {
     }
 }
 
+fn install_hints(bar: &Bar) {
+    use windows::Win32::UI::Controls::*;
+    unsafe {
+        let Ok(tip) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, None,
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),0,0,0,0,Some(bar.hwnd),None,None,None) else { return };
+        for (child, text) in [
+            (bar.mic,w!("Start, pause or resume the mic. During speech, interrupt Terra.")),
+            (bar.models,w!("Speech recognition: choose Turbo or Shunya")),
+            (bar.scope,w!("Choose mode and app. Drive controls the primary screen.")),
+            (bar.expand,w!("Type a command (Ctrl+K)")),
+            (bar.stop,w!("Stop the session or decline sharing")),
+            (bar.status,w!("Drag to move Terra")),
+        ] {
+            let info = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: bar.hwnd,
+                uId: child.0 as usize,
+                lpszText: windows::core::PWSTR(text.0.cast_mut()),
+                ..Default::default()
+            };
+            SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&info as *const _ as isize)));
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let hwnd = create()?;
     unsafe {
@@ -1265,6 +1505,8 @@ pub fn run() -> Result<(), String> {
             return Err(format!("Could not exclude the voice bar from capture: {error}"));
         }
         let mut bar = Bar::new(hwnd)?;
+        install_hints(&bar);
+        bar.load_model(super::audio::preferred());
         bar.layout();
         HANDLE.store(hwnd.0 as isize, Ordering::Release);
         BAR.with(|state| *state.borrow_mut() = Some(bar));
@@ -1277,7 +1519,9 @@ pub fn run() -> Result<(), String> {
                     let slot = slot.borrow();
                     slot.as_ref().is_some_and(|bar| msg.hwnd == bar.task && bar.idle())
                 });
-            if task_key && msg.wParam.0 == 13 {
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x4b && windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(17) < 0 {
+                SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(EXPAND)), None);
+            } else if task_key && msg.wParam.0 == 13 {
                 SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(SEND)), None);
             } else if !IsDialogMessageW(hwnd, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -1306,6 +1550,13 @@ mod tests {
     fn drag_anchor_survives_expansion_and_clamps_to_work_area() {
         let area = RECT { left: -1280, top: 0, right: 0, bottom: 720 };
         let anchor = POINT { x: -500, y: 400 };
+        for dpi in [96,120,144] {
+            for (w,h) in [(334,62),(402,210)] {
+                let (w,h) = (w*dpi/96,h*dpi/96);
+                let origin = position(area,POINT{x:-1,y:0},w,h);
+                assert!(origin.x >= area.left && origin.x+w <= area.right && origin.y >= 0 && origin.y+h<=area.bottom);
+            }
+        }
         assert_eq!(position(area, anchor, 275, 54), POINT { x: -637, y: 346 });
         assert_eq!(position(area, anchor, 398, 202), POINT { x: -699, y: 198 });
         assert_eq!(position(area, POINT { x: -50, y: 50 }, 398, 202), POINT { x: -398, y: 0 });
@@ -1363,6 +1614,9 @@ mod tests {
         for size in [24, 36, 48] {
             for (icon, ink) in [
                 (Icon::Microphone, BLACK),
+                (Icon::Pause, BLACK),
+                (Icon::Resume, BLACK),
+                (Icon::Speaker, BLACK),
                 (Icon::Keyboard, WHITE),
                 (Icon::Collapse, WHITE),
                 (Icon::Stop, ORANGE),

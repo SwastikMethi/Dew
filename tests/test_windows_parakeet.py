@@ -112,3 +112,124 @@ def test_overlap_can_interrupt_but_cannot_approve(speech):
     frames = [(b"\x00\x20" * 480, 16000, True, True)] * 6 + [(bytes(960), 16000, True, False)] * 20
     speech.stream(SimpleNamespace(device="gpu", transcribe=lambda *_: "yes"), out, frames)
     assert json.loads(out.getvalue().splitlines()[-1]) == {"text": "yes", "quiet": False}
+
+def test_roman_display_preserves_english_numbers_and_negation():
+    from freefall.audio.windows_shunya import roman
+
+    assert roman("Chrome खोलो") == "Chrome kholo"
+    assert roman("Calculator में 23 plus 19 करो") == "Calculator mein 23 plus 19 karo"
+    assert roman("Chrome बंद मत करो") == "Chrome band mat karo"
+
+
+def test_live_draft_never_becomes_a_final_or_crosses_turns():
+    from threading import Event
+
+    from freefall.audio.vad import VADEvent
+    from freefall.audio.windows_shunya import LiveDecoder
+
+    started, release = Event(), Event()
+
+    def delayed(pcm, draft):
+        started.set()
+        assert release.wait(2)
+        return "yes"
+
+    live = LiveDecoder(SimpleNamespace(decode=delayed, transcribe=lambda pcm, rate: "मत करो"))
+    try:
+        live.start(0)
+        live.submit(VADEvent("speech", b"a", 0.6), 16000, True)
+        assert started.wait(2)
+        live.start(1)
+        live.submit(VADEvent("end", b"b", 2), 16000, False)
+        release.set()
+        live.pending.result(timeout=2)
+        assert live.poll() == {"generation": 2, "quiet": False, "display": "mat karo", "text": "मत करो"}
+        assert live.poll() is None
+    finally:
+        release.set()
+        live.close()
+
+
+def test_live_updates_are_display_only():
+    from freefall.audio.vad import VADEvent
+    from freefall.audio.windows_shunya import LiveDecoder
+
+    live = LiveDecoder(SimpleNamespace(decode=lambda pcm, draft: "Chrome खोलो"))
+    try:
+        live.start(0)
+        live.submit(VADEvent("speech", b"a", 0.6), 16000, True)
+        live.pending.result(timeout=2)
+        assert live.poll() == {"partial": "Chrome kholo", "generation": 1}
+        live.reset()
+        assert live.poll() is None
+    finally:
+        live.close()
+
+def test_shunya_repetition_and_timeout_never_become_commands(monkeypatch):
+    import pytest
+    from concurrent.futures import Future
+    from freefall.audio import windows_shunya as stt
+
+    monkeypatch.setattr(stt, "heard_speech", lambda *_: True)
+    model = SimpleNamespace(decode=lambda _: "close " + "tain " * 10)
+    assert stt.Shunya.transcribe(model, b"x", 16000) == ""
+    live = stt.LiveDecoder(model)
+    try:
+        live.pending = Future()
+        live.deadline = 0
+        with pytest.raises(TimeoutError):
+            live.poll()
+    finally:
+        live.close()
+
+
+@pytest.mark.parametrize("error,reason", [(None, None), (TimeoutError(), "timed out"),
+    (RuntimeError("STT HTTP 429: secret"), "quota exceeded"), (RuntimeError("secret"), "transcription failed")])
+def test_groq_completed_speech_only(error, reason):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from freefall.audio.windows_shunya import TrialError, groq_final
+
+    provider = SimpleNamespace(transcribe=AsyncMock(return_value="Open Chrome", side_effect=error))
+    if error:
+        with pytest.raises(TrialError, match=reason) as caught:
+            asyncio.run(groq_final(provider, b"audio"))
+        assert "secret" not in str(caught.value)
+    else:
+        assert asyncio.run(groq_final(provider, b"audio")) == "Open Chrome"
+    provider.transcribe.assert_awaited_once_with(b"audio", 16000)
+
+
+def test_groq_requires_key_before_loading_model(tmp_path, monkeypatch):
+    from freefall.audio.windows_shunya import Shunya, TrialError
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(TrialError, match="GROQ_API_KEY"):
+        Shunya(tmp_path, "groq")
+
+
+def test_late_final_never_published():
+    from concurrent.futures import Future
+    from freefall.audio.windows_shunya import LiveDecoder
+
+    live = LiveDecoder(None)
+    try:
+        live.pending = Future()
+        live.pending.set_result("yes")
+        live.deadline = 0
+        with pytest.raises(TimeoutError):
+            live.poll()
+        assert live.poll() is None
+    finally:
+        live.close()
+
+
+def test_stop_fences_every_session():
+    import io
+
+    from freefall.audio.windows_parakeet import sessions
+
+    reply = io.StringIO()
+    requests = sessions(io.StringIO('{"stream":true}\nSTOP\n{}\nSTOP\n' * 20), reply)
+    assert [raw for raw, _ in requests] == ['{"stream":true}', '{}'] * 20
+    assert reply.getvalue().splitlines() == ["STOPPED"] * 40

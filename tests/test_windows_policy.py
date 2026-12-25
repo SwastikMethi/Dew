@@ -415,3 +415,16 @@ def test_windows_cannot_disable_live_hooks(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_run_async", lambda *_: pytest.fail("unexpected live input"))
     assert cli.main(["run", "--live", "--yes-live", "--provider", "ollama:test", "--no-tap"]) == 2
     assert "requires the Esc" in capsys.readouterr().out
+
+
+def test_desktop_drive_cursor_priority():
+    text = prompt.system_prompt(platform="windows", windows_desktop=True, app_client=True)
+    assert text.index("taskbar icon once") < text.index("double-click a visible desktop") < text.index("click Start")
+    assert "Press win to open Start" not in text and "Use app menus by keyboard" not in text
+    assert "Verify the requested foreground" in text and "multiple windows" in text
+
+
+def test_terra_language_is_bar_only():
+    for bar in (False, True):
+        text = prompt.system_prompt(platform="windows", guide=True, terra_bar=bar)
+        assert ("natural Hinglish" in text) == bar

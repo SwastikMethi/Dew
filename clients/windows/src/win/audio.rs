@@ -37,7 +37,9 @@ pub fn dictate(worker: &Mutex<Option<ParakeetWorker>>) -> Result<String, String>
                 *slot = Some(ParakeetWorker::start()?);
             }
             let result = slot.as_mut().expect("worker started").listen();
-            if result.is_err() {
+            if slot.as_ref().is_some_and(|w| w.shared) {
+                release(slot.take().unwrap());
+            } else if result.is_err() {
                 *slot = None;
             }
             result
@@ -47,14 +49,117 @@ pub fn dictate(worker: &Mutex<Option<ParakeetWorker>>) -> Result<String, String>
     }
 }
 
+// The bar creates a new WinInput per job. Only one job can lease the warm decoder.
+static BAR_STT: Mutex<Option<LocalSpeech>> = Mutex::new(None);
+
+struct LocalSpeech {
+    model: &'static str,
+    worker: Option<ParakeetWorker>,
+    busy: bool,
+}
+
+pub(super) fn preference() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Freefall/terra-stt"))
+}
+
+fn local_choice(value: Option<&str>) -> &'static str {
+    if value == Some("shunya") { "shunya" } else { "turbo" }
+}
+
+#[test]
+fn local_default_and_corrupt_choice() {
+    assert_eq!(local_choice(None), "turbo");
+    assert_eq!(local_choice(Some("groq")), "turbo");
+    assert_eq!(local_choice(Some("shunya")), "shunya");
+}
+
+pub(super) fn preferred() -> &'static str {
+    local_choice(preference().and_then(|p| std::fs::read_to_string(p).ok()).as_deref())
+}
+
+pub(super) fn switch(model: &'static str) -> (Option<&'static str>, &'static str) {
+    let mut slot = BAR_STT.lock().unwrap();
+    let state = slot.get_or_insert(LocalSpeech { model, worker: None, busy: false });
+    let old = state.worker.as_ref().map(|_| state.model);
+    if state.busy { return (Some(state.model), "Mic busy"); }
+    if old == Some(model) { return (old, "Ready"); }
+    let available = std::env::current_exe().ok().is_some_and(|exe| {
+        let Some(root) = exe.parent().and_then(|p| p.parent()) else { return false };
+        let dir = root.join("stt-trial").join(format!("{model}-ct"));
+        matches!(model, "turbo" | "shunya") && ["config.json", "model.bin", "tokenizer.json"]
+            .iter().all(|name| dir.join(name).is_file())
+    });
+    if !available { return (old, "Model missing"); }
+    state.worker = None; // Drop kills and waits before another CUDA context can start.
+    match ParakeetWorker::launch(Some(model)) {
+        Ok(worker) => {
+            state.worker = Some(worker);
+            state.model = model;
+            let saved = preference().is_some_and(|path| {
+                std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, model)).is_ok()
+            });
+            (Some(model), if !saved { "Ready, unsaved" } else if model == "turbo" { "Turbo ready" } else { "Shunya ready" })
+        }
+        Err(_) => {
+            state.worker = old.and_then(|name| ParakeetWorker::launch(Some(name)).ok());
+            if state.worker.is_some() { (old, "Restored previous mic") } else { (None, "Mic unavailable") }
+        }
+    }
+}
+
+pub(super) fn release(mut worker: ParakeetWorker) {
+    if !worker.shared { return; }
+    let mut slot = BAR_STT.lock().unwrap();
+    if let Some(state) = slot.as_mut() {
+        state.busy = false;
+        if worker.send("STOP").is_ok() && worker.wait_for("STOPPED", 4).is_ok() {
+            worker.onset.store(0, Ordering::Release);
+            state.worker = Some(worker);
+        }
+    }
+}
+
 pub struct ParakeetWorker {
+    shared: bool,
     child: std::process::Child,
     lines: mpsc::Receiver<(String, u64)>,
     onset: Arc<AtomicU64>,
 }
 
+fn speech_error(value: &serde_json::Value) -> String {
+    match value["error"].as_str() {
+        Some(msg @ ("Set GROQ_API_KEY" | "Groq timed out" | "Groq quota exceeded" |
+            "Groq transcription failed" | "Speech trial unavailable" | "Speech recognition timed out")) => msg.into(),
+        _ => "Local speech recognition failed".into(),
+    }
+}
+
 impl ParakeetWorker {
     pub(super) fn start() -> Result<Self, String> {
+        let mut slot = BAR_STT.lock().unwrap();
+        if let Some(state) = slot.as_mut() {
+            if state.busy { return Err("Microphone already in use".into()); }
+            let worker = match state.worker.take() {
+                Some(w) if w.onset() != u64::MAX => w,
+                stale => { drop(stale); Self::launch(Some(state.model))? }
+            };
+            state.busy = true;
+            return Ok(worker);
+        }
+        Self::launch(None)
+    }
+
+    fn wait_for(&self, marker: &str, seconds: u64) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < end {
+            let (line, _) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now()))
+                .map_err(|_| "Local speech worker unavailable")?;
+            if line == marker { return Ok(()); }
+        }
+        Err("Voice worker timed out".into())
+    }
+
+    fn launch(choice: Option<&str>) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let root = exe
             .parent()
@@ -63,11 +168,15 @@ impl ParakeetWorker {
         let python = crate::brain::bundled_python(&exe).ok_or("Bundled Python not found")?;
         let runtime = root.join("voice-runtime");
         let model = root.join("voice-models").join("parakeet-v3");
-        if !runtime.is_dir() || !model.is_dir() {
+        if !runtime.is_dir() || (choice.is_none() && !model.is_dir()) {
             return Err("Parakeet runtime or model is missing".into());
         }
         let bootstrap = "import os,sys;sys.path.insert(0,os.environ['FREEFALL_PARAKEET_RUNTIME']);from freefall.audio.windows_parakeet import main;main()";
-        let mut child = Command::new(python)
+        let mut command = Command::new(python);
+        if let Some(name) = choice {
+            command.env("TERRA_LOCAL_STT", name).env("TERRA_SHARED_STT", "1");
+        }
+        let mut child = command
             .args(["-I", "-u", "-c", bootstrap])
             .env("FREEFALL_PARAKEET_RUNTIME", runtime)
             .env("FREEFALL_PARAKEET_MODEL", model)
@@ -100,13 +209,16 @@ impl ParakeetWorker {
                     "READY" => {
                         eprintln!("Listening... Speak now.");
                     }
+                    "STT_FALLBACK" => eprintln!("Shunya unavailable. Using Parakeet."),
                     "FALLBACK" => eprintln!("GPU unavailable. Using local CPU speech recognition."),
                     "LOG_FAILED" => eprintln!("Could not write the local voice log."),
                     _ => {}
                 }
             }
         });
-        Ok(Self { child, lines, onset })
+        let worker = Self { child, lines, onset, shared: choice.is_some() };
+        if worker.shared { worker.wait_for("WARM", 60)?; }
+        Ok(worker)
     }
 
     pub(super) fn start_stream(&mut self) -> Result<(), String> {
@@ -122,8 +234,25 @@ impl ParakeetWorker {
         match self.lines.try_recv() {
             Ok((line, generation)) => {
                 let value: serde_json::Value = serde_json::from_str(&line).map_err(|_| "Invalid voice response")?;
+                if value["fallback"] == "parakeet" {
+                    return Ok(Some(VoiceEvent::ParakeetFallback));
+                }
+                if let Some(id) = value.get("generation") {
+                    if id.as_u64() != Some(generation) || generation != self.onset() {
+                        return Ok(None);
+                    }
+                }
+                if let Some(draft) = value.get("partial") {
+                    if value.get("text").is_some() || value.get("generation").is_none() {
+                        return Err("Invalid voice preview".into());
+                    }
+                    let text = draft.as_str().filter(|s| s.len() <= 4000 && !s.chars().any(char::is_control))
+                        .ok_or("Invalid voice preview")?;
+                    return Ok(Some(VoiceEvent::Preview(text.into(), generation)));
+                }
                 if let Some(words) = value.get("text").and_then(|v| v.as_str()) {
-                    Ok(Some(VoiceEvent::Transcript(words.into(), generation, value["quiet"] == true)))
+                    Ok(Some(VoiceEvent::Transcript(words.into(), generation, value["quiet"] == true,
+                        value["display"].as_str().filter(|s| !s.is_empty() && s.len() <= 4000 && !s.chars().any(char::is_control)).map(str::to_owned))))
                 } else if let Some(echo_cancelled) = value["ready"].as_bool() {
                     Ok(Some(VoiceEvent::Ready { echo_cancelled }))
                 } else if value["reconnect"] == true {
@@ -131,7 +260,7 @@ impl ParakeetWorker {
                 } else if value["idle"] == true {
                     Ok(Some(VoiceEvent::Idle))
                 } else {
-                    Err("Local speech recognition failed".into())
+                    Err(speech_error(&value))
                 }
             }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
@@ -171,7 +300,7 @@ impl ParakeetWorker {
                     if let Some(text) = result.get("text").and_then(|v| v.as_str()) {
                         return Ok(text.to_string());
                     }
-                    return Err("Local speech recognition failed".into());
+                    return Err(speech_error(&result));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Voice worker stopped".into()),
@@ -248,27 +377,25 @@ fn listen(script: &str) -> std::io::Result<String> {
 #[derive(Default)]
 pub(super) struct BarVoice {
     engine: Option<(std::process::Child, mpsc::Receiver<String>)>,
-    use_sapi: bool,
     turn: u64,
     cloud: bool,
 }
 
 impl BarVoice {
     pub(super) fn new(cloud: bool) -> Self {
-        Self { cloud, turn: 0, use_sapi: false, engine: None }
+        Self { cloud, turn: 0, engine: Self::start(cloud) }
     }
 
     fn start(cloud: bool) -> Option<(std::process::Child, mpsc::Receiver<String>)> {
         let exe = std::env::current_exe().ok()?;
         let root = exe.parent()?.parent()?;
-        let runtime = root.join("tts-runtime");
-        let model = root.join("voice-models/kokoro");
-        if !runtime.is_dir() || !model.join("kokoro-v1.0.int8.onnx").is_file()
-            || !model.join("voices-v1.0.bin").is_file() {
-            return None;
-        }
-        let mut child = Command::new(crate::brain::bundled_python(&exe)?)
-            .args(["-I", "-B", "-u", "-X", "utf8", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
+        let runtime = root.join("libra-runtime");
+        let model = root.join("voice-models/libra");
+        let python = runtime.join("Scripts/python.exe");
+        if !runtime.is_dir() || !model.is_dir() { return None; }
+        let mut child = Command::new(python)
+            .args(["-E", "-P"])
+            .args(["-B", "-u", "-X", "utf8", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
             .arg(runtime).arg(model).arg(if cloud { "cloud" } else { "local" })
             .creation_flags(0x08000000)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -283,6 +410,14 @@ impl BarVoice {
         Some((child, rx))
     }
 
+    // Turn zero only renders a local prefix. Playback still requires a separate approved request.
+    pub(super) fn prepare(&mut self, text: &str) {
+        if self.cloud || text.len() > 4000 { return; }
+        if let Some((child, _)) = &mut self.engine {
+            let _ = writeln!(child.stdin.as_mut().expect("piped audio input"), "{}", serde_json::json!([0, text]));
+        }
+    }
+
     fn stop(&mut self) {
         if let Some((mut child, _)) = self.engine.take() {
             let _ = child.kill();
@@ -290,11 +425,10 @@ impl BarVoice {
         }
     }
 
-    pub(super) fn speak(&mut self, words: &str, fallback: impl Fn(), cancelled: impl Fn() -> bool) -> Result<(), String> {
+    pub(super) fn speak(&mut self, words: &str, ready: mpsc::Sender<Instant>, fallback: impl Fn(), cancelled: impl Fn() -> bool) -> Result<(), String> {
         if cancelled() { return Ok(()); }
-        if !self.use_sapi && self.engine.is_none() {
+        if self.engine.is_none() {
             self.engine = Self::start(self.cloud);
-            self.use_sapi = self.engine.is_none();
         }
         let esc = monitor::escapes();
         let started = Instant::now();
@@ -308,16 +442,28 @@ impl BarVoice {
             if words.len() <= 4000 && writeln!(input, "{request}").is_ok() {
                 while started.elapsed() < Duration::from_secs(120) {
                     if cancelled() || interrupted(esc) {
+                        // Stop output without unloading the model. Kill a stuck worker as a fallback.
+                        if writeln!(input, "[{turn},null]").is_ok() {
+                            let deadline = Instant::now() + Duration::from_millis(500);
+                            while let Ok(state) = events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                                if state == format!("CANCELLED {turn}") {
+                                    return Err("Playback stopped".into());
+                                }
+                                if Instant::now() >= deadline { break; }
+                            }
+                        }
                         self.stop();
                         return Err("Playback stopped".into());
                     }
                     match events.recv_timeout(Duration::from_millis(25)) {
+                        Ok(state) if state == "WARM" => continue,
                         Ok(state) if state == "LOCAL" => {
                             self.cloud = false;
                             fallback();
                         }
                         Ok(state) if state == format!("DONE {turn} {seq}") && played => return Ok(()),
                         Ok(state) if state == format!("PLAYING {turn} {seq}") => {
+                            if !played { let _ = ready.send(Instant::now()); }
                             played = true;
                             seq += 1;
                         }
@@ -331,14 +477,12 @@ impl BarVoice {
                 }
             }
             self.stop();
-            self.use_sapi = true;
         }
         if played {
             return Err("Local playback ended early".into());
         }
         if interrupted(esc) { return Err("Playback stopped".into()); }
-        fallback();
-        speak_until(words, cancelled)
+        Err("Voice unavailable. Check the Libra installation.".into())
     }
 }
 

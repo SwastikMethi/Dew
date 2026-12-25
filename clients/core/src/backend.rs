@@ -56,6 +56,8 @@ pub trait Accessibility {
     }
 
     /// Selected and focused controls in the last tree, for local approval checks.
+    fn tabs(&self) -> Vec<(String, bool, Vec<i32>)> { Vec::new() }
+    fn select_tab(&self, _id: &[i32]) -> Result<(), &'static str> { Err("Cannot select tab.") }
     fn approval_selection(&self) -> Vec<(usize, bool, String)> { Vec::new() }
 
     /// The bound target's accessibility tree, rects in pixels of the frame
@@ -70,7 +72,9 @@ pub trait Accessibility {
 pub enum VoiceEvent {
     Ready { echo_cancelled: bool },
     Reconnect,
-    Transcript(String, u64, bool),
+    ParakeetFallback,
+    Preview(String, u64),
+    Transcript(String, u64, bool, Option<String>),
     Idle,
 }
 
@@ -91,8 +95,17 @@ pub trait Input {
 
     fn accept_voice(&mut self, _generation: u64) {}
 
+    fn window_set(&self) -> Vec<(usize, TargetBinding, String, String)> { Vec::new() }
+    fn close_window(&self, _window: usize, _owner: TargetBinding) -> Result<(), &'static str> { Err("Cannot close window.") }
+    fn explorer_file(&self, _window: usize, _spec: &str, _expected: Option<&str>) -> Result<String, String> {
+        Err("Cannot verify Explorer selection.".into())
+    }
+    fn window_closed(&self, _window: usize) -> bool { false }
+
     fn window_title(&self) -> Option<String> { None }
 
+    fn input_epoch(&self) -> u64 { 0 }
+    fn restore_bar_focus(&self, _window: usize, _owner: TargetBinding, _epoch: u64) {}
     fn focused_window(&self) -> Option<usize> {
         None
     }
