@@ -7,7 +7,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -28,6 +28,35 @@ const ORANGE: COLORREF = COLORREF(0x2f81ff);
 const WHITE: COLORREF = COLORREF(0xf7f7f7);
 const STATUS: usize = 107;
 const MODES: [&str; 4] = ["dry-run", "guide", "background", "drive"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker { Combined, Mode, Target }
+
+unsafe fn fill_picker(menu: HMENU, picker: Picker, mode: usize, app: &str, apps: &std::collections::BTreeSet<String>,
+    cloud: bool, interruptible: bool) {
+    unsafe {
+        let checked = |yes| if yes { MF_CHECKED } else { MF_STRING };
+        if picker != Picker::Target {
+            for (index, name) in NAMES.iter().enumerate() {
+                let _ = AppendMenuW(menu, checked(mode == index), index + 1, &HSTRING::from(*name));
+            }
+        }
+        if picker != Picker::Mode {
+            if picker == Picker::Combined { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); }
+            for (i, name) in apps.iter().enumerate() {
+                let _ = AppendMenuW(menu, checked(mode != 3 && name == app), 10 + i,
+                    &HSTRING::from(name.replace('&', "&&")));
+            }
+        }
+        if picker == Picker::Combined {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, checked(!cloud), 6, w!("Local AI voice (Libra)"));
+            let _ = AppendMenuW(menu, checked(cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
+            let _ = AppendMenuW(menu, checked(!interruptible), 8, w!("Take turns"));
+            let _ = AppendMenuW(menu, checked(interruptible), 9, w!("Interrupt by voice (/talk, echo control required)"));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Icon {
@@ -427,7 +456,9 @@ fn bar_display_leaves_english_and_numbers_intact() {
     assert_eq!(display_reply("मैं Chrome 42"), "main Chrome 42");
 }
 
+mod terra;
 struct Bar {
+    view: Option<terra::View>,
     hwnd: HWND,
     mic: HWND,
     models: HWND,
@@ -549,6 +580,7 @@ impl Bar {
             );
             SendMessageW(task, 0x00c5, Some(WPARAM(2000)), None);
             Ok(Self {
+                view: None,
                 hwnd,
                 mic: button(w!("Mic"), MIC)?,
                 models: button(w!("Speech recognition"), MODEL)?,
@@ -568,7 +600,7 @@ impl Bar {
                 model: None,
                 loading: None,
                 voice: Arc::new(std::sync::Mutex::new(super::audio::BarVoice::new(false))),
-                mode: 0,
+                mode: 3,
                 anchor: None,
                 transition: None,
                 follow: None,
@@ -579,7 +611,7 @@ impl Bar {
                 phase: 0,
                 task,
                 status: child(hwnd, w!("STATIC"), w!("Terra"), WINDOW_STYLE(13), STATUS)?,
-                scope: button(w!("Preview - Choose app"), MODE)?,
+                scope: button(w!("Drive"), MODE)?,
                 reply: child(
                     hwnd,
                     w!("EDIT"),
@@ -629,6 +661,13 @@ impl Bar {
         format!("{} \u{b7} {target}", NAMES[self.mode])
     }
 
+    fn set_cloud(&mut self, cloud: bool) {
+        if self.cloud != cloud {
+            self.cloud = cloud;
+            self.voice = Arc::new(std::sync::Mutex::new(super::audio::BarVoice::new(cloud)));
+        }
+    }
+
     fn pick_model(&mut self) {
         if !self.idle() { return; }
         unsafe {
@@ -638,7 +677,7 @@ impl Bar {
                 let _ = AppendMenuW(menu,flag,id,&HSTRING::from(title));
             }
             let mut rect = RECT::default();
-            let _ = GetWindowRect(self.models,&mut rect);
+            let _ = GetWindowRect(if self.view.is_some() {self.hwnd} else {self.models},&mut rect);
             let _ = SetForegroundWindow(self.hwnd);
             let id = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_BOTTOMALIGN,rect.left,rect.top,None,self.hwnd,None).0;
             let _ = DestroyMenu(menu);
@@ -647,10 +686,7 @@ impl Bar {
         }
     }
 
-    fn pick(&mut self) {
-        if !self.idle() {
-            return;
-        }
+    fn apps() -> std::collections::BTreeSet<String> {
         let mut apps = std::collections::BTreeSet::new();
         for window in super::probe::raw_windows() {
             if !window.visible
@@ -669,29 +705,30 @@ impl Bar {
                 apps.insert(name.to_string());
             }
         }
+        apps
+    }
+
+    fn selection_changed(&mut self, before: (usize, String)) {
+        if before != (self.mode, self.app.clone()) {
+            self.follow.take();
+            if self.view.is_none() { self.expanded = !get(self.task).is_empty(); }
+            set(self.reply, "");
+            set(self.status, "Ready");
+            self.layout();
+        }
+        self.restore_target(false);
+    }
+
+    fn pick(&mut self, picker: Picker) {
+        if !self.idle() || (picker == Picker::Target && self.mode == 3) {
+            return;
+        }
+        let apps = Self::apps();
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let checked = |yes| if yes { MF_CHECKED } else { MF_STRING };
-            for (index, name) in NAMES.iter().enumerate() {
-                let _ = AppendMenuW(menu, checked(self.mode == index), index + 1, &HSTRING::from(*name));
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            for (i, app) in apps.iter().enumerate() {
-                let _ = AppendMenuW(
-                    menu,
-                    checked(self.mode != 3 && app == &self.app),
-                    10 + i,
-                    &HSTRING::from(app.replace('&', "&&")),
-                );
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, checked(!self.cloud), 6, w!("Local AI voice (Libra)"));
-            let _ = AppendMenuW(menu, checked(self.cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
-            let _ = AppendMenuW(menu, checked(!self.interruptible), 8, w!("Take turns"));
-            let _ = AppendMenuW(menu, checked(self.interruptible), 9, w!("Interrupt by voice (/talk, echo control required)"));
-            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
+            fill_picker(menu, picker, self.mode, &self.app, &apps, self.cloud, self.interruptible);
             let mut pos = RECT::default();
-            let _ = GetWindowRect(self.scope, &mut pos);
+            let _ = GetWindowRect(if self.view.is_some() {self.hwnd} else {self.scope}, &mut pos);
             let _ = SetForegroundWindow(self.hwnd);
             let id = TrackPopupMenu(
                 menu,
@@ -709,10 +746,7 @@ impl Bar {
                 return;
             }
             if id == 6 || id == 7 {
-                if self.cloud != (id == 7) {
-                    self.cloud = id == 7;
-                    self.voice = Arc::new(std::sync::Mutex::new(super::audio::BarVoice::new(self.cloud)));
-                }
+                self.set_cloud(id == 7);
                 return;
             }
             if id == 5 {
@@ -734,20 +768,63 @@ impl Bar {
                     self.mode = 0;
                 }
             }
-            if before != (self.mode, self.app.clone()) {
-                self.follow.take();
-                self.expanded = !get(self.task).is_empty();
-                set(self.reply, "");
-                set(self.status, "Ready");
-                self.layout();
+            self.selection_changed(before);
+        }
+    }
+
+    fn command(&mut self, id: usize) {
+        let hwnd = self.hwnd;
+        unsafe {
+            match id {
+                MIC if self.playback.is_some() => {
+                    if let Some(cancel) = &self.playback {
+                        cancel.store(true, Ordering::Release);
+                        set(self.status, "Interrupted");
+                    }
+                }
+                MIC | EXPAND if self.pause.is_some() => {
+                    self.edit_after_pause = id == EXPAND;
+                    if let Some(tx) = self.pause.take() {
+                        let _ = tx.send(());
+                    }
+                    self.layout();
+                }
+                MIC => self.start(true),
+                EXPAND if self.idle() => {
+                    let front = GetForegroundWindow();
+                    if front != hwnd && !front.is_invalid() { self.previous = front; }
+                    self.toggle();
+                    if self.expanded && self.idle() {
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetActiveWindow(hwnd);
+                        if let Some(view) = &self.view { view.focus(); } else { let _ = SetFocus(Some(self.task)); }
+                    } else if !self.expanded {
+                        self.restore_target(false);
+                    }
+                }
+                STOP => self.cancel(),
+                SEND if self.consent.is_some() => {
+                    let accepted = self.restore_target(self.mode == 3);
+                    if let Some(answer) = self.consent.take() {
+                        let _ = answer.send(accepted);
+                    }
+                    set(self.send, "Send");
+                    let _ = EnableWindow(self.send, false);
+                    self.expanded = false;
+                    set(self.reply, "");
+                    self.layout();
+                }
+                SEND => self.start(false),
+                MODEL => self.pick_model(),
+                MODE => self.pick(Picker::Combined),
+                _ => {},
             }
-            self.restore_target(false);
         }
     }
 
     fn toggle(&mut self) {
         self.expanded = !self.expanded;
-        self.transition = motion_enabled().then(|| (std::time::Instant::now(), self.expanded));
+        self.transition = (self.view.is_none() && motion_enabled()).then(|| (std::time::Instant::now(), self.expanded));
         if self.transition.is_some() {
             unsafe {
                 SetTimer(Some(self.hwnd), 2, 16, None);
@@ -761,6 +838,11 @@ impl Bar {
     }
 
     fn layout_at(&mut self, relocate: bool) {
+        if let Some(view) = &self.view {
+            set(self.scope, &self.scope_label());
+            view.layout(self.hwnd, &mut self.anchor, relocate);
+            return;
+        }
         unsafe {
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let px = |v| v * dpi as i32 / 96;
@@ -898,7 +980,13 @@ impl Bar {
         self.blocked = false;
         let mode = self.mode;
         if mode != 3 && self.app.is_empty() {
-            self.pick();
+            if self.view.is_some() {
+                set(self.status, "Choose an app");
+                self.expanded = true;
+                self.layout();
+                return;
+            }
+            self.pick(Picker::Combined);
             if self.mode != mode || self.app.is_empty() || self.loading.is_some() {
                 return;
             }
@@ -1060,6 +1148,7 @@ impl Bar {
     }
 
     fn cancel(&mut self) {
+        super::doodle::takeover();
         self.follow.take();
         if let Some((stop, _, _)) = &self.job {
             stop.store(true, Ordering::Release);
@@ -1094,7 +1183,7 @@ impl Bar {
             if message == "Ready" || message.ends_with(" ready") {
                 set(self.status,"Ready");
                 if self.first_use {
-                    self.notice("Click the mic to talk or the keyboard to type. Drag the status to move Terra. Choose a mode and app below the status. Drive controls the primary screen.");
+                    self.notice("Use the microphone to talk or expand to type. Choose a mode and app before starting. Drive controls the primary screen.");
                 }
             } else {
                 set(self.status,if model.is_some() {"Check model"} else {"Mic unavailable"});
@@ -1166,7 +1255,7 @@ impl Bar {
                     if self.expanded {
                         unsafe {
                             let _ = SetForegroundWindow(self.hwnd);
-                            let _ = SetFocus(Some(self.task));
+                            if let Some(view) = &self.view { view.focus(); } else { let _ = SetFocus(Some(self.task)); }
                         }
                     }
                 }
@@ -1303,6 +1392,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     }
                     WM_TIMER if wp.0 == 2 => bar.layout(),
                     WM_TIMER => bar.tick(),
+                    WM_NCHITTEST if bar.view.is_some() => return None,
                     WM_NCHITTEST => {
                         let mut point = POINT {
                             x: lp.0 as i16 as i32,
@@ -1336,6 +1426,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         let mut rect = RECT::default();
                         let _ = GetClientRect(hwnd, &mut rect);
                         let px = |n| n * GetDpiForWindow(hwnd) as i32 / 96;
+                        if bar.view.is_some() {
+                            FillRect(dc, &rect, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                            let _ = EndPaint(hwnd, &ps);
+                            return Some(LRESULT(0));
+                        }
                         FillRect(dc, &rect, bar.black);
                         rounded(
                             dc,
@@ -1379,52 +1474,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         return Some(LRESULT(bar.black.0 as isize));
                     }
                     WM_COMMAND if wp.0 >> 16 != 0 => return None,
-                    WM_COMMAND => match wp.0 & 0xffff {
-                        MIC if bar.playback.is_some() => {
-                            if let Some(cancel) = &bar.playback {
-                                cancel.store(true, Ordering::Release);
-                                set(bar.status, "Interrupted");
-                            }
-                        }
-                        MIC | EXPAND if bar.pause.is_some() => {
-                            bar.edit_after_pause = wp.0 & 0xffff == EXPAND;
-                            if let Some(tx) = bar.pause.take() {
-                                let _ = tx.send(());
-                            }
-                            bar.layout();
-                        }
-                        MIC => bar.start(true),
-                        EXPAND if bar.idle() => {
-                            let front = GetForegroundWindow();
-                            if front != hwnd && !front.is_invalid() { bar.previous = front; }
-                            bar.toggle();
-                            if bar.expanded && bar.idle() {
-                                let _ = SetForegroundWindow(hwnd);
-                                let _ = SetActiveWindow(hwnd);
-                                let _ = SetFocus(Some(bar.task));
-                            } else if !bar.expanded {
-                                bar.restore_target(false);
-                            }
-                        }
-                        STOP => bar.cancel(),
-                        SEND if bar.consent.is_some() => {
-                            let accepted = bar.restore_target(bar.mode == 3);
-                            if let Some(answer) = bar.consent.take() {
-                                let _ = answer.send(accepted);
-                            }
-                            set(bar.send, "Send");
-                            let _ = EnableWindow(bar.send, false);
-                            bar.expanded = false;
-                            set(bar.reply, "");
-                            bar.layout();
-                        }
-                        SEND => bar.start(false),
-                        MODEL => bar.pick_model(),
-                        MODE => bar.pick(),
-                        _ => return None,
-                    },
+                    WM_COMMAND => bar.command(wp.0 & 0xffff),
+                    terra::MESSAGE => bar.messages(),
                     _ => return None,
                 }
+                if matches!(msg, WM_TIMER | WM_COMMAND | terra::MESSAGE) { bar.sync_page(); }
                 Some(LRESULT(0))
             })
             .ok()
@@ -1434,13 +1488,17 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 }
 
 fn create() -> Result<HWND, String> {
-    super::init()?;
+    use windows::Win32::{System::Com::*,UI::HiDpi::*};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(err)?;
+    }
     // SAFETY: this thread owns the window and pumps its messages until its worker exits.
     unsafe {
         let module = GetModuleHandleW(None).map_err(err)?;
         let class = w!("TerraVoiceBar");
         if RegisterClassW(&WNDCLASSW {
-            style: CS_DROPSHADOW,
+            style: WNDCLASS_STYLES::default(),
             lpfnWndProc: Some(window),
             hInstance: HINSTANCE(module.0),
             lpszClassName: class,
@@ -1499,12 +1557,15 @@ fn install_hints(bar: &Bar) {
 
 pub fn run() -> Result<(), String> {
     let hwnd = create()?;
+    // Keep the helper alive through startup, idle periods and worker shutdown.
+    let _pointer = super::doodle::session().map_err(|e| eprintln!("Using Windows cursor: {e}")).ok();
     unsafe {
         if let Err(error) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
             let _ = DestroyWindow(hwnd);
             return Err(format!("Could not exclude the voice bar from capture: {error}"));
         }
         let mut bar = Bar::new(hwnd)?;
+        bar.view = terra::View::open(hwnd).map_err(|e| eprintln!("Using native bar: {e}")).ok();
         install_hints(&bar);
         bar.load_model(super::audio::preferred());
         bar.layout();
@@ -1530,6 +1591,7 @@ pub fn run() -> Result<(), String> {
         }
         if let Some(mut bar) = BAR.with(|slot| slot.borrow_mut().take()) {
             bar.cancel();
+            bar.view.take();
             HANDLE.store(0, Ordering::Release);
             let _ = KillTimer(Some(hwnd), 1);
             let _ = DestroyWindow(hwnd);
@@ -1545,6 +1607,63 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_pickers_only_contain_their_options() {
+        let apps = ["Chrome".to_string(), "Editor".to_string()].into_iter().collect();
+        unsafe {
+            let modes = CreatePopupMenu().unwrap();
+            fill_picker(modes, Picker::Mode, 3, "", &apps, false, true);
+            assert_eq!(GetMenuItemCount(Some(modes)), 4);
+            assert_eq!((0..4).map(|i| GetMenuItemID(modes, i)).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+            let targets = CreatePopupMenu().unwrap();
+            fill_picker(targets, Picker::Target, 0, "", &apps, false, true);
+            assert_eq!(GetMenuItemCount(Some(targets)), 2);
+            assert_eq!((0..2).map(|i| GetMenuItemID(targets, i)).collect::<Vec<_>>(), vec![10, 11]);
+            DestroyMenu(modes).unwrap();
+            DestroyMenu(targets).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "interactive desktop and built freefall-windows.exe required"]
+    fn terra_pointer_tracks_drive_for_whole_bar_session() {
+        use crate::win::{doodle, input::WinInput};
+        use freefall_client_core::{backend::Input, plan::PlannedEvent, protocol::Mode};
+        use std::time::Duration;
+        super::super::init().unwrap();
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP,
+                0, 0, 0, 0, None, None, None, None).unwrap();
+            let pointer = doodle::session().unwrap();
+            HANDLE.store(hwnd.0 as isize, Ordering::Release);
+            let overlay = FindWindowW(w!("STATIC"), w!("Terra pointer")).unwrap();
+            assert!(IsWindowVisible(overlay).as_bool());
+            for _ in 0..2 {
+                let mut input = WinInput::default();
+                let mut p = POINT::default();
+                GetCursorPos(&mut p).unwrap();
+                let event = PlannedEvent::MouseMove { x: p.x as f64, y: p.y as f64 };
+                input.post(&[event], Mode::Drive, None).unwrap();
+                assert_eq!(FindWindowW(w!("STATIC"), w!("Terra pointer")).unwrap(), overlay);
+                doodle::takeover();
+                input.let_go().unwrap();
+                input.release_all().unwrap();
+                drop(input);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(IsWindowVisible(overlay).as_bool());
+                assert_ne!(WindowFromPoint(p), overlay);
+            }
+            HANDLE.store(0, Ordering::Release);
+            DestroyWindow(hwnd).unwrap();
+            drop(pointer);
+            for _ in 0..100 {
+                if !IsWindow(Some(overlay)).as_bool() { return; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("pointer survived bar shutdown");
+        }
+    }
 
     #[test]
     fn drag_anchor_survives_expansion_and_clamps_to_work_area() {

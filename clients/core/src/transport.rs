@@ -6,7 +6,8 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tungstenite::{Message, WebSocket};
@@ -81,27 +82,26 @@ fn reader_gone() -> io::Error {
 /// blocking recv that times out leaves the socket in an indeterminate state,
 /// and a later call failed with WSA_IO_PENDING ("Overlapped I/O operation is
 /// in progress", os error 997), which ended the session. Instead one thread
-/// blocks in `read` with no timeout and hands each chunk over a channel;
-/// `recv` waits on the channel for at most its timeout. Writes stay blocking
+/// blocks in `read` with no timeout and hands chunks to the WebSocket
+/// decoder over a bounded channel. Writes stay blocking
 /// writes on the socket, as before. Dropping the pipe shuts the socket down;
 /// the thread ends when the brain closes its end (on Windows, a shutdown does
 /// not wake a read that is already blocked, so a brain that hangs with the
 /// socket open keeps one parked thread until it closes or exits).
 struct Pipe {
     tcp: TcpStream,
-    rx: Receiver<io::Result<Vec<u8>>>,
+    rx: Option<Receiver<io::Result<Vec<u8>>>>,
     buf: Vec<u8>,
     pos: usize,
     /// The reader thread stopped: end of stream, or the error in `err`.
     done: bool,
     /// The reader's error, handed to the next read once.
     err: Option<io::Error>,
-    /// While set (the handshake), reads wait for data until this instant.
-    block_until: Option<Instant>,
+    handshake_deadline: Instant,
 }
 
 impl Pipe {
-    fn new(tcp: TcpStream) -> io::Result<Pipe> {
+    fn new(tcp: TcpStream, handshake_deadline: Instant) -> io::Result<Pipe> {
         let mut reader = tcp.try_clone()?;
         let (tx, rx) = sync_channel(PIPE_CHUNKS);
         std::thread::Builder::new()
@@ -122,25 +122,13 @@ impl Pipe {
             })?;
         Ok(Pipe {
             tcp,
-            rx,
+            rx: Some(rx),
             buf: Vec::new(),
             pos: 0,
             done: false,
             err: None,
-            block_until: None,
+            handshake_deadline,
         })
-    }
-
-    /// Wait up to `timeout` for bytes (or the end of the stream) to read.
-    fn wait(&mut self, timeout: Duration) {
-        if self.pos < self.buf.len() || self.done {
-            return;
-        }
-        match self.rx.recv_timeout(timeout) {
-            Ok(next) => self.take(next),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => self.take(Err(reader_gone())),
-        }
     }
 
     fn take(&mut self, next: io::Result<Vec<u8>>) {
@@ -171,23 +159,12 @@ impl Read for Pipe {
             return Err(e);
         }
         if self.pos >= self.buf.len() && !self.done {
-            let next = match self.block_until {
-                Some(until) => self
-                    .rx
-                    .recv_timeout(until.saturating_duration_since(Instant::now()))
-                    .map_err(|e| match e {
-                        RecvTimeoutError::Timeout => Some(io::Error::from(ErrorKind::TimedOut)),
-                        RecvTimeoutError::Disconnected => None,
-                    }),
-                None => self.rx.try_recv().map_err(|e| match e {
-                    TryRecvError::Empty => Some(io::Error::from(ErrorKind::WouldBlock)),
-                    TryRecvError::Disconnected => None,
-                }),
-            };
-            match next {
+            // After the handshake the decoder feeds us chunks outside the socket lock.
+            let rx = self.rx.as_ref().ok_or(ErrorKind::WouldBlock)?;
+            match rx.recv_timeout(self.handshake_deadline.saturating_duration_since(Instant::now())) {
                 Ok(next) => self.take(next),
-                Err(None) => self.take(Err(reader_gone())),
-                Err(Some(e)) => return Err(e),
+                Err(RecvTimeoutError::Disconnected) => self.take(Err(reader_gone())),
+                Err(RecvTimeoutError::Timeout) => return Err(ErrorKind::TimedOut.into()),
             }
             if let Some(e) = self.err.take() {
                 return Err(e);
@@ -217,7 +194,8 @@ impl Drop for Pipe {
 }
 
 pub struct WsTransport {
-    ws: WebSocket<Pipe>,
+    ws: Arc<Mutex<WebSocket<Pipe>>>,
+    incoming: Receiver<Result<Message, String>>,
     close_reason: Option<String>,
 }
 
@@ -226,56 +204,98 @@ impl WsTransport {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
-        let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
-        pipe.block_until = Some(deadline_after(timeout));
+        let pipe = Pipe::new(stream, deadline_after(timeout)).map_err(|e| e.to_string())?;
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
-        ws.get_mut().block_until = None;
-        Ok(WsTransport { ws, close_reason: None })
+        let chunks = ws.get_mut().rx.take().unwrap();
+        let ws = Arc::new(Mutex::new(ws));
+        let socket = Arc::downgrade(&ws);
+        let (tx, incoming) = sync_channel(8);
+        // Keep reading control frames during speech, consent and follow-up waits.
+        // Never hold the socket lock while waiting for bytes or the application.
+        std::thread::Builder::new()
+            .name("brain-websocket".into())
+            .spawn(move || {
+                let mut next = None;
+                loop {
+                    let result = {
+                        let Some(ws) = socket.upgrade() else { return };
+                        let mut ws = ws.lock().unwrap();
+                        if let Some(chunk) = next.take() {
+                            ws.get_mut().take(chunk);
+                        }
+                        let result = ws.read();
+                        if matches!(result, Ok(Message::Close(_))) {
+                            let _ = ws.flush();
+                        }
+                        result
+                    };
+                    let message = match result {
+                        // The next read flushes tungstenite's automatic pong.
+                        Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+                        Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                            next = Some(chunks.recv().unwrap_or_else(|_| Err(reader_gone())));
+                            continue;
+                        }
+                        Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                            Ok(Message::Close(None))
+                        }
+                        other => other.map_err(|e| e.to_string()),
+                    };
+                    let last = matches!(message, Err(_) | Ok(Message::Close(_)));
+                    if tx.send(message).is_err() || last {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(WsTransport {
+            ws,
+            incoming,
+            close_reason: None,
+        })
     }
 }
 
 #[cfg(test)]
 impl WsTransport {
     fn socket_read_timeout(&self) -> Option<Duration> {
-        self.ws.get_ref().tcp.read_timeout().unwrap()
+        self.ws.lock().unwrap().get_ref().tcp.read_timeout().unwrap()
     }
 }
 
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
-        self.ws.send(Message::text(text)).map_err(|e| e.to_string())
+        self.ws
+            .lock()
+            .unwrap()
+            .send(Message::text(text))
+            .map_err(|e| e.to_string())
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
+        self.ws
+            .lock()
+            .unwrap()
+            .send(Message::binary(bytes))
+            .map_err(|e| e.to_string())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
         // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain
         // already sent still get read by a zero-timeout recv.
         let deadline = deadline_after(timeout.max(Duration::from_millis(1)));
-        loop {
-            return match self.ws.read() {
-                Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
-                Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
-                Ok(Message::Close(frame)) => {
-                    self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
-                    Ok(Some(Incoming::Closed))
-                }
-                Ok(_) => continue, // ping/pong: tungstenite answers on the next write
-                // Only the pipe says WouldBlock (nothing buffered yet); a timeout
-                // from the socket itself is an error, not "nothing arrived".
-                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Ok(None);
-                    }
-                    self.ws.get_mut().wait(left);
-                    continue;
-                }
-                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    Ok(Some(Incoming::Closed))
-                }
-                Err(e) => Err(e.to_string()),
-            };
+        match self
+            .incoming
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(Ok(Message::Text(t))) => Ok(Some(Incoming::Text(t.to_string()))),
+            Ok(Ok(Message::Binary(b))) => Ok(Some(Incoming::Binary(b.to_vec()))),
+            Ok(Ok(Message::Close(frame))) => {
+                self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                Ok(Some(Incoming::Closed))
+            }
+            Ok(Ok(_)) => unreachable!("control frames handled by decoder"),
+            Ok(Err(e)) => Err(e),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Ok(Some(Incoming::Closed)),
         }
     }
     fn close_reason(&self) -> Option<String> {
@@ -337,12 +357,12 @@ mod tests {
         feed(tx);
         Pipe {
             tcp,
-            rx,
+            rx: Some(rx),
             buf: Vec::new(),
             pos: 0,
             done: false,
             err: None,
-            block_until: None,
+            handshake_deadline: deadline_after(Duration::from_secs(1)),
         }
     }
 
@@ -352,7 +372,6 @@ mod tests {
         // taken by `recv` as "nothing yet" and waited on forever.
         for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::Interrupted] {
             let mut pipe = pipe_fed_by(|tx| tx.send(Err(io::Error::from(kind))).unwrap());
-            pipe.wait(Duration::from_millis(100));
             let e = pipe.read(&mut [0u8; 8]).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Other, "{kind:?}");
             assert!(e.to_string().starts_with("brain socket reader:"), "{e}");
@@ -360,7 +379,6 @@ mod tests {
         // Any other kind is kept, so tungstenite still reads a reset after a
         // close as the connection closing.
         let mut pipe = pipe_fed_by(|tx| tx.send(Err(io::Error::from(ErrorKind::ConnectionReset))).unwrap());
-        pipe.wait(Duration::from_millis(100));
         let e = pipe.read(&mut [0u8; 8]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::ConnectionReset);
         assert!(e.to_string().starts_with("brain socket reader:"), "{e}");
@@ -371,15 +389,18 @@ mod tests {
         let mut pipe = pipe_fed_by(drop);
         let e = pipe.read(&mut [0u8; 8]).unwrap_err();
         assert!(e.to_string().contains("brain socket reader"), "{e}");
-        let mut waited = pipe_fed_by(drop);
-        waited.wait(Duration::from_millis(100));
-        assert!(waited.read(&mut [0u8; 8]).is_err());
+        // After handoff the decoder must be able to release the lock for writers.
+        let mut handed_off = pipe_fed_by(drop);
+        handed_off.rx.take();
+        assert_eq!(
+            handed_off.read(&mut [0u8; 8]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
     }
 
     #[test]
     fn a_clean_end_of_stream_reads_as_zero_bytes() {
         let mut pipe = pipe_fed_by(|tx| tx.send(Ok(Vec::new())).unwrap());
-        pipe.wait(Duration::from_millis(100));
         assert_eq!(pipe.read(&mut [0u8; 8]).unwrap(), 0);
     }
 
@@ -410,6 +431,30 @@ mod tests {
             serve(tungstenite::accept(s).unwrap());
         });
         (url, handle)
+    }
+
+    #[test]
+    fn ws_answers_pings_while_the_application_waits_for_input() {
+        let (tx, rx) = channel();
+        let (url, server) = brain(move |mut ws| {
+            ws.send(Message::text("follow-up")).unwrap();
+            for n in 0..3 {
+                ws.send(Message::Ping(vec![n].into())).unwrap();
+                assert_eq!(ws.read().unwrap(), Message::Pong(vec![n].into()));
+            }
+            tx.send(()).unwrap();
+            ws.send(Message::text("next")).unwrap();
+            let _ = ws.read();
+        });
+        let timeout = Duration::from_secs(3);
+        let mut t = WsTransport::connect(&url, timeout).unwrap();
+        // No application reads or writes until the server gets its pong.
+        rx.recv_timeout(timeout).expect("idle client missed ping");
+        for text in ["follow-up", "next"] {
+            assert_eq!(t.recv(timeout).unwrap(), Some(Incoming::Text(text.into())));
+        }
+        drop(t);
+        server.join().unwrap();
     }
 
     #[test]

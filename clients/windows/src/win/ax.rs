@@ -368,31 +368,25 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        macro_rules! pattern {
+            ($interface:ty, $id:expr) => {
+                live.GetCurrentPatternAs::<$interface>($id)
+                    .map_err(|error| format!("uia: unavailable: {}: {error}", act.via()))?
+            };
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {
-                UiaAct::Invoke => live
-                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    .and_then(|p| p.Invoke()),
-                UiaAct::Toggle => live
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .and_then(|p| p.Toggle()),
-                UiaAct::Select => live
-                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                    .and_then(|p| p.Select()),
-                UiaAct::Expand => live
-                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                    .and_then(|p| p.Expand()),
-                UiaAct::DefaultAction => live
-                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                    .and_then(|p| p.DoDefaultAction()),
+                UiaAct::Invoke => pattern!(IUIAutomationInvokePattern, UIA_InvokePatternId).Invoke(),
+                UiaAct::Toggle => pattern!(IUIAutomationTogglePattern, UIA_TogglePatternId).Toggle(),
+                UiaAct::Select => pattern!(IUIAutomationSelectionItemPattern, UIA_SelectionItemPatternId).Select(),
+                UiaAct::Expand => pattern!(IUIAutomationExpandCollapsePattern, UIA_ExpandCollapsePatternId).Expand(),
+                UiaAct::DefaultAction => pattern!(IUIAutomationLegacyIAccessiblePattern, UIA_LegacyIAccessiblePatternId).DoDefaultAction(),
                 UiaAct::Focus => live.SetFocus(),
-                UiaAct::SetValue(v) => live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+                UiaAct::SetValue(v) => pattern!(IUIAutomationValuePattern, UIA_ValuePatternId).SetValue(&BSTR::from(v.as_str())),
             }
         }
-        .map_err(err("act"))?;
+        .map_err(|error| format!("uia: act: {}: {error}; action may have occurred", act.via()))?;
         Ok(act.via())
     }
 }

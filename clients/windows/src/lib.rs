@@ -63,6 +63,10 @@ pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     use freefall_client_core::consent;
     #[cfg(windows)]
+    if args == ["--terra-pointer"] {
+        return runner::exit_code(win::doodle::run());
+    }
+    #[cfg(windows)]
     if args == ["--bar"] {
         return runner::exit_code(win::bar::run());
     }

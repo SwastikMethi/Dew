@@ -32,6 +32,7 @@ use crate::winlist;
 /// skips it and `release_all` lets go of it.
 #[derive(Default)]
 pub struct WinInput {
+    doodle: super::doodle::Doodle,
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
@@ -222,7 +223,9 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
-        if super::bar::active() {
+        let bar_active = super::bar::active();
+        let takeover = super::doodle::takeover_count();
+        if bar_active {
             if super::bar::owns_foreground() {
                 return Err("Drive stopped because Terra has focus".into());
             }
@@ -238,6 +241,8 @@ impl WinInput {
                     _ => {}
                 }
             }
+        } else if events.iter().any(|e| matches!(e, PlannedEvent::MouseMove { .. })) {
+            self.doodle.prepare().map_err(|e| format!("Terra pointer: {e}"))?;
         }
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
@@ -296,7 +301,13 @@ impl WinInput {
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut send,
+            &mut |records| {
+                if bar_active {
+                    super::doodle::send_if_current(takeover, records, send)
+                } else {
+                    self.doodle.dispatch(records, send)
+                }
+            },
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
@@ -521,7 +532,7 @@ impl Input for WinInput {
     ) -> Result<&'static str, String> {
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
-            Mode::Drive => self.drive(events, target),
+            Mode::Drive => self.drive(events, target).inspect_err(|_| self.doodle.hide()),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
     }
@@ -543,6 +554,7 @@ type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> V
 
 impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        self.doodle.hide();
         if self.held.is_empty() {
             return Ok(Vec::new());
         }
@@ -566,4 +578,36 @@ fn browser_preview_checks_links_without_launching() {
     assert_eq!(input.preview_link("https://example.com"), Ok(true));
     assert_eq!(input.preview_link("notepad"), Ok(false));
     assert!(input.preview_link("file:///unsafe").is_err());
+}
+
+#[test]
+#[ignore = "interactive desktop and built freefall-windows.exe required"]
+fn terra_pointer_tracks_drive_and_releases_without_bar() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+    super::init().unwrap();
+    let mut input = WinInput::default();
+    input.doodle.prepare().unwrap();
+    unsafe {
+        let overlay = FindWindowW(w!("STATIC"), w!("Terra pointer")).unwrap();
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).unwrap();
+        let event = PlannedEvent::MouseMove { x: p.x as f64, y: p.y as f64 };
+        input.drive(std::slice::from_ref(&event), None).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(IsWindowVisible(overlay).as_bool());
+        let mut r = windows::Win32::Foundation::RECT::default();
+        GetWindowRect(overlay, &mut r).unwrap();
+        assert_eq!(((r.left+r.right)/2, (r.top+r.bottom)/2), (p.x,p.y));
+        assert_ne!(WindowFromPoint(p), overlay);
+        super::doodle::takeover();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!IsWindowVisible(overlay).as_bool());
+        input.drive(&[event], None).unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(IsWindowVisible(overlay).as_bool());
+        input.let_go().unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!IsWindowVisible(overlay).as_bool());
+    }
 }

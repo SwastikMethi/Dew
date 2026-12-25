@@ -24,6 +24,63 @@ use crate::transport::{Incoming, Transport};
 pub const STOPPED_DURING_PROMPT: &str = "Stopped during prompt";
 
 #[test]
+fn element_recovery_only_retries_actions_known_not_to_have_run() {
+    use crate::backend::{Accessibility, Input};
+    use crate::privacy::AxNode;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    const APP: TargetBinding = TargetBinding { pid: 42, start_time: 7 };
+    struct Ax { calls: Rc<Cell<usize>>, ambiguous: bool }
+    impl Accessibility for Ax {
+        fn foreground(&self) -> Option<(TargetBinding, isize)> { Some((APP, 123)) }
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(vec![AxNode { role: "button".into(), title: Some("Extensions".into()), enabled: true,
+                owner: Some(APP), rect: [10, 10, 20, 20], ..Default::default() }])
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            self.calls.set(self.calls.get() + 1);
+            Err(if self.ambiguous { "uia: act: ax-press: action may have occurred" }
+                else { "uia: unavailable: ax-press" }.into())
+        }
+    }
+    struct Pointer(Rc<Cell<usize>>, bool);
+    impl Input for Pointer {
+        fn name(&self) -> &'static str { "test" }
+        fn focused_window(&self) -> Option<usize> { Some(if self.1 { 456 } else { 123 }) }
+        fn post(&mut self, events: &[plan::PlannedEvent], _: Mode, target: Option<TargetBinding>) -> Result<&'static str, String> {
+            assert_eq!(target, Some(APP));
+            assert_eq!(events.len(), 3);
+            self.0.set(self.0.get() + 1);
+            Ok("hid-events")
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> { Ok(vec![]) }
+    }
+    for (ambiguous, focus_changed) in [(false, false), (true, false), (false, true)] {
+        let calls = Rc::new(Cell::new(0));
+        let clicks = Rc::new(Cell::new(0));
+        let (mut backends, _) = crate::fakes::backends(None);
+        backends.ax = Box::new(Ax { calls: calls.clone(), ambiguous });
+        backends.input = Box::new(Pointer(clicks.clone(), focus_changed));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        cfg.scope = CaptureScope::Private { display: 1, binding: APP, name: "test".into() };
+        let mut c = Client::new(cfg, crate::transport::mem_pair().0, backends);
+        let m = Mapping { region: [0., 0., 100., 100.], frame: [100, 100] };
+        c.frames.push_back((1, m, Some(123)));
+        let tree = c.b.ax.tree(APP, m.region, m.frame).unwrap();
+        let (elements, _) = privacy::element_table(&tree, APP, m.frame);
+        c.tables.push_back(("t1".into(), elements));
+        let cmd: WireCommand = serde_json::from_value(json!({"cmd_id":"c1","line":"press #1","frame_seq":1,
+            "mode":"drive","element":{"table":"t1","n":1}})).unwrap();
+        let result = c.run_element(&cmd, &Line::PressElement { n: 1 });
+        assert_eq!(result.is_ok(), !ambiguous && !focus_changed);
+        assert_eq!(calls.get(), if ambiguous || focus_changed { 1 } else { 2 });
+        assert_eq!(clicks.get(), usize::from(!ambiguous && !focus_changed));
+    }
+}
+
+#[test]
 fn spoken_close_posts_one_chord_only_if_the_foreground_stays_the_same() {
     use crate::backend::Input;
     use std::cell::Cell;
@@ -1386,6 +1443,7 @@ impl<T: Transport> Client<T> {
                 && (e.y - el.y).abs() <= 1
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
+                && e.dialog == el.dialog
         };
         let current = now.into_iter().find(same).ok_or("stale_target")?;
         let action = match line {
@@ -1423,7 +1481,49 @@ impl<T: Transport> Client<T> {
         if self.element_target() != Some(target) {
             return Err("stale_target".into());
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let epoch = self.b.input.input_epoch();
+        let foreground = self.b.ax.foreground();
+        let mut via = self.b.ax.act(target, &current, &action);
+        if matches!(action, AxAction::Press) && current.role == "button" && self.cfg.mode == Mode::Drive
+            && via.as_ref().is_err_and(|e| e.starts_with("uia: unavailable:"))
+        {
+            let frame_window = self.frames.iter().find(|f| Some(f.0) == c.frame_seq.or(c.seq)).and_then(|f| f.2);
+            let unchanged = |this: &Self| {
+                foreground.is_some_and(|(owner, hwnd)| owner == target
+                    && frame_window == Some(hwnd as usize)
+                    && this.b.ax.foreground() == foreground
+                    && this.b.input.focused_window() == Some(hwnd as usize))
+                    && this.b.input.input_epoch() == epoch
+                    && epoch != u64::MAX && !this.voice_pending() && !this.stopped
+            };
+            if !unchanged(self) { return Err("Focus or input changed; check before retrying.".into()); }
+            let tree = self.b.ax.tree(target, m.region, m.frame)?;
+            let (fresh, _) = privacy::element_table(&tree, target, m.frame);
+            let mut matches = fresh.into_iter().filter(same);
+            let refreshed = matches.next().ok_or("stale_target")?;
+            if matches.next().is_some() { return Err("Ambiguous target; check before retrying.".into()); }
+            if refreshed.enabled == Some(false) || !unchanged(self) { return Err("Target changed; check before retrying.".into()); }
+            via = self.b.ax.act(target, &refreshed, &action);
+            if via.as_ref().is_err_and(|e| e.starts_with("uia: unavailable:")) {
+                let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                let (fresh, _) = privacy::element_table(&tree, target, m.frame);
+                let mut matches = fresh.into_iter().filter(same);
+                let button = matches.next().ok_or("stale_target")?;
+                if matches.next().is_some() { return Err("Ambiguous target; check before retrying.".into()); }
+                let inside = button.x >= 0 && button.y >= 0 && button.w > 0 && button.h > 0
+                    && button.x.checked_add(button.w).is_some_and(|x| x <= i64::from(m.frame[0]))
+                    && button.y.checked_add(button.h).is_some_and(|y| y <= i64::from(m.frame[1]));
+                if button.enabled == Some(false) || !inside || !unchanged(self) {
+                    return Err("Target changed; check before retrying.".into());
+                }
+                let line = Line::Click { x: button.x + button.w / 2, y: button.y + button.h / 2,
+                    button: lines::Button::Left, count: 1 };
+                let events = plan::plan(&line, &m)?;
+                return self.b.input.post(&events, Mode::Drive, Some(target))
+                    .map(|v| json!({ "via": v, "element": read_back, "recovered_from": "uia unavailable" }));
+            }
+        }
+        let via = via.map_err(|e| format!("{e}; element {} {:?}", current.role, current.label.as_ref().or(current.title.as_ref())))?;
         Ok(json!({ "via": via, "element": read_back }))
     }
 
