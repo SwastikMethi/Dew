@@ -1,6 +1,6 @@
 """Build helper for Freefall.dmg: the bundled brain, its signature, the notary plan.
 
-Called by scripts/build_dmg.sh; each step is a subcommand so it can be run
+Each step is a subcommand so it can be run
 and tested on its own:
 
     python3 scripts/dmg_brain.py fetch  --cache DIR            download + verify the pinned runtime
@@ -18,8 +18,7 @@ The runtime is a relocatable CPython from python-build-standalone, pinned by
 exact release, version and SHA-256 below. The brain's dependencies are the
 exact pins in pyproject.toml, installed from scripts/brain-lock.txt with
 --require-hashes --no-deps from PyPI only; staging fails if the lock and the
-pins differ. Nothing here uploads anything; notarization runs only from
-build_dmg.sh and only when its credentials are set.
+pins differ. Nothing here uploads anything.
 """
 
 from __future__ import annotations
@@ -40,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # ---------------------------------------------------------------- the pin
 # Bump deliberately: change all four together (the release's SHA256SUMS has
-# the checksum), then rebuild and run scripts/check_dmg.sh.
+# the checksum).
 RUNTIME = {
     "python": "3.13.18",
     "release": "20261124",
@@ -685,7 +684,7 @@ def sign(app: Path, identity: str | None, work: Path) -> None:
 
 # ---------------------------------------------------------------- plan
 def plan(env: dict[str, str]) -> dict:
-    """What build_dmg.sh can do with this environment. Never prints values.
+    """What signing steps are possible with this environment. Never prints values.
 
     FREEFALL_SIGN_ID              "Developer ID Application: Name (TEAMID)" in the login keychain
     FREEFALL_NOTARY_PROFILE       a notarytool keychain profile (xcrun notarytool store-credentials NAME)

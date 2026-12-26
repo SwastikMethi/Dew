@@ -10,7 +10,7 @@ import Testing
                      extra: String = "") -> Data {
         let t = tag ?? "v" + version
         var s = #"{"status":"\#(status)","current":"0.2.0","version":"\#(version)","tag":"\#(t)","#
-            + #""notes_url":"https://github.com/o/freefall/releases/tag/\#(t)","releases_url":"https://github.com/o/freefall/releases","#
+            + #""notes_url":"https://github.com/SwastikMethi/Dew/releases/tag/\#(t)","releases_url":"https://github.com/SwastikMethi/Dew/releases","#
             + #""asset":{"name":"Freefall-macOS.dmg","size":123,"sha256":"\#(sha)","team_id":null,"publisher":null}"#
         if let path { s += #","path":"\#(path)""# }
         return Data((s + extra + "}").utf8)
@@ -73,20 +73,20 @@ import Testing
             Issue.record("expected available"); return
         }
         #expect(o.version == "0.3.0" && o.tag == "v0.3.0" && o.asset.size == 123 && o.asset.teamID == nil)
-        #expect(o.releasesURL?.absoluteString == "https://github.com/o/freefall/releases")
+        #expect(o.releasesURL?.absoluteString == "https://github.com/SwastikMethi/Dew/releases")
         let d = UpdateCheck.parse(Self.json("downloaded", path: "/p/Updates/Freefall-macOS.dmg"), current: "0.2.0")
         guard case .downloaded(let o2) = d else { Issue.record("expected downloaded"); return }
         #expect(o2.path == "/p/Updates/Freefall-macOS.dmg")
     }
 
     @Test func parsesOtherStatuses() {
-        let up = Data(#"{"status":"up_to_date","message":"Freefall is up to date."}"#.utf8)
-        #expect(UpdateCheck.parse(up, current: "0.2.0") == .upToDate("Freefall is up to date."))
-        let err = Data(#"{"status":"error","error":"The update is not signed by Freefall's update key, so it was refused."}"#.utf8)
+        let up = Data(#"{"status":"up_to_date","message":"Dew is up to date."}"#.utf8)
+        #expect(UpdateCheck.parse(up, current: "0.2.0") == .upToDate("Dew is up to date."))
+        let err = Data(#"{"status":"error","error":"The update is not signed by Dew's update key, so it was refused."}"#.utf8)
         #expect(UpdateCheck.parse(err, current: "0.2.0")
-            == .failed("The update is not signed by Freefall's update key, so it was refused.", releases: nil))
-        let nokey = Data(#"{"status":"no_key","message":"m","releases_url":"https://github.com/o/freefall/releases"}"#.utf8)
-        #expect(UpdateCheck.parse(nokey, current: "0.2.0") == .noKey("m", releasesURL: URL(string: "https://github.com/o/freefall/releases")))
+            == .failed("The update is not signed by Dew's update key, so it was refused.", releases: nil))
+        let nokey = Data(#"{"status":"no_key","message":"m","releases_url":"https://github.com/SwastikMethi/Dew/releases"}"#.utf8)
+        #expect(UpdateCheck.parse(nokey, current: "0.2.0") == .noKey("m", releasesURL: URL(string: "https://github.com/SwastikMethi/Dew/releases")))
         let nobuild = Data(#"{"status":"no_build","message":"none"}"#.utf8)
         #expect(UpdateCheck.parse(nobuild, current: "0.2.0") == .noBuild("none"))
     }
@@ -101,7 +101,7 @@ import Testing
             Data(#"{"status":"available","version":"0.3.0","tag":"v0.3.0","asset":{"name":"x","size":0,"sha256":"ab"}}"#.utf8),
         ]
         for d in bad {
-            #expect(UpdateCheck.parse(d, current: "0.2.0") == .failed(UpdateCheck.unreadable, releases: nil) || UpdateCheck.parse(d, current: "0.2.0") == .failed(UpdateCheck.unreadable, releases: URL(string: "https://github.com/o/freefall/releases")),
+            #expect(UpdateCheck.parse(d, current: "0.2.0") == .failed(UpdateCheck.unreadable, releases: nil) || UpdateCheck.parse(d, current: "0.2.0") == .failed(UpdateCheck.unreadable, releases: URL(string: "https://github.com/SwastikMethi/Dew/releases")),
                     "\(String(decoding: d, as: UTF8.self))")
         }
     }

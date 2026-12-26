@@ -68,6 +68,6 @@ def test_the_release_workflow_refuses_a_tag_for_another_version():
     job = re.search(r"(?ms)^  version:\n(.*?)(?=^  [\w-]+:\n)", text)
     assert job, "no version job in release.yml"
     assert "pyproject.toml" in job.group(1) and "GITHUB_REF_NAME" in job.group(1)
-    for build in ("dmg", "appimage", "msi"):
+    for build in ("appimage", "msi"):
         m = re.search(rf"(?ms)^  {build}:\n(.*?)(?=^  [\w-]+:\n)", text)
         assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), f"{build} must need version"

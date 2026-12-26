@@ -2,8 +2,7 @@
 
 `make app` signs with a stable identity: the local one when this Mac already
 has it, else the only Apple Development identity, else a new self-signed one
-in its own keychain. The DMG for other Macs never uses a local identity. The
-choice runs on canned `security find-identity` output; nothing here touches a
+in its own keychain. The choice runs on canned `security find-identity` output; nothing here touches a
 real keychain or builds the app."""
 
 import re
@@ -104,11 +103,9 @@ def test_make_app_is_stable_and_make_app_adhoc_undoes_it():
     assert "signing-keychain.pass" in forget
 
 
-def test_a_source_install_defaults_to_stable_and_the_dmg_never_does():
+def test_a_source_install_defaults_to_stable():
     install = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert 'FREEFALL_SIGNING="${FREEFALL_SIGNING:-stable}" "$ROOT/app/scripts/bundle.sh"' in install
-    dmg = (ROOT / "scripts" / "build_dmg.sh").read_text(encoding="utf-8")
-    assert 'FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"' in dmg
     # A bare bundle.sh stays ad hoc: only make app and install.sh ask for stable.
     assert 'SIGNING="${FREEFALL_SIGNING:-adhoc}"' in BUNDLE.read_text(encoding="utf-8")
 
