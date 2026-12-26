@@ -15,6 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from typing import Callable, TextIO, Protocol
 
 from ..console import pad, truncate
@@ -22,6 +23,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -520,6 +522,8 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._cycle_turns: list[tuple] = []
+        self._cycle_retry: list[tuple] = []
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -2024,13 +2028,43 @@ class Brain:
         self._turn_actions.append(cmd.as_written)
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
+    def _repeats_cycle(self, acts: list[str]) -> bool:
+        frame = self.ring.newest()
+        if (
+            self.cfg.dry_run or frame is None or self._seq_at_mutation is None or frame.seq <= self._seq_at_mutation
+            or self._last_dispatch_t is None or not shows_after(frame, self._last_dispatch_t, self._last_dispatch_client_t)
+        ):
+            self._cycle_turns.clear()
+            self._cycle_retry.clear()
+            return False
+        table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
+        controls = table.state_text(len(table)) if table and table.frame_seq == frame.seq else None
+        # shortcut: exact pixels defer changing overlays to the task limit until capture can isolate them.
+        # The accessibility table alone can miss visible results.
+        screen = (frame.meta.get("display"), frame.meta.get("windows"), sha256(frame.jpeg).digest(), controls)
+        step = (tuple(acts), screen)
+        self._cycle_turns.append(step)
+        del self._cycle_turns[:-16]
+        if self._cycle_retry:
+            if step == self._cycle_retry[-1]:
+                self._cycle_retry.pop()
+                return not self._cycle_retry
+            self._cycle_retry.clear()
+        for size in range(2, min(8, len(self._cycle_turns) // 2) + 1):
+            cycle = self._cycle_turns[-size:]
+            if len({actions for actions, _ in cycle}) > 1 and cycle == self._cycle_turns[-2 * size:-size]:
+                self._cycle_retry = cycle[::-1]
+                self.feedback.append(
+                    "The same actions returned to the same screens. Try a different approach or report what remains."
+                )
+                break
+        return False
+
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
-        True when the turn only tried to repeat itself again (every action
-        was skipped): the run is stuck. A repeat counts only when the screen
-        did not change during the turn: the same click on a wizard's Next, or
-        the same scroll down a page, that keeps changing the screen is making
-        progress, not stuck."""
+        True when a retry completes a cycle on the same screens, or when
+        every line was refused or skipped as a repeat. Single-turn repeats
+        only count when the screen did not change during the turn."""
         acts = self._turn_actions
         if not acts:
             # A refused line is never recorded as an action, so a planner that
@@ -2044,6 +2078,10 @@ class Brain:
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = 0
+        if self._repeats_cycle(acts):
+            result.status = "stuck"
+            result.error = "repeated action cycle; task incomplete"
+            return True
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
