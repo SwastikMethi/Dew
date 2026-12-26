@@ -858,11 +858,16 @@ class ChatGPTProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        text_only: bool = False,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
         client = await self._client()
         instructions, items = build_input(messages, images)
-        started = await client.request("thread/start", self._thread_params(instructions))
+        params = self._thread_params(instructions)
+        if text_only:
+            params["baseInstructions"] = instructions.removeprefix(TOOL_PREAMBLE)
+            params["dynamicTools"] = []
+        started = await client.request("thread/start", params)
         thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
         if not thread_id:
             raise ProviderError("Codex thread/start returned no thread id")
@@ -905,7 +910,7 @@ class ChatGPTProvider:
                 method = msg.get("method")
                 params = msg.get("params") or {}
                 if "id" in msg:  # a request from Codex
-                    if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
+                    if not text_only and method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
                         call = str(params.get("callId") or "")
                         lines = split_lines(params.get("arguments"))
                         repeat = bool(call) and call in calls_seen

@@ -43,7 +43,7 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
-from . import routines
+from . import learning, routines
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -351,6 +351,7 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.learning = False
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -400,7 +401,7 @@ class Session:
         if isinstance(self.telemetry, TerraLog):
             self.telemetry.event(kind, **fields)
 
-    async def emit(self, kind, **data):
+    async def emit(self, kind, /, **data):
         log = self.telemetry
         if getattr(log, "failed", False) and not log.warned and kind != "session.created":
             log.warned = True
@@ -509,6 +510,9 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        self.learning = bool(self.owner and platform == "windows" and "memory.proposals" in self.capabilities)
+        if self.learning and self.telemetry:
+            self.telemetry.private_text = True
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -523,6 +527,7 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            **({"memory_proposals": True} if self.learning else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
@@ -837,12 +842,13 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
+                    learn = self.learning and not replay and d.get("source") in ("typed", "voice")
                     if (d.get("terra_voice") is True and self.owner and self.platform == "windows"
                             and not replay and self.cfg.provider == "chatgpt:gpt-6.1-terra"):
-                        await self.start(d["text"], user=True, provider=self.cfg.provider, direct_voice=True,
+                        await self.start(d["text"], user=True, provider=self.cfg.provider, direct_voice=True, learn=learn,
                                          bar=d.get("source") in ("voice", "typed"), scoped=d.get("verify_targets") is True)
                     else:
-                        await self.start(d["text"], user=not replay)
+                        await self.start(d["text"], user=not replay, learn=learn)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -888,6 +894,12 @@ class Session:
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
+                if self.learning:
+                    def scope(value):
+                        return next((line for line in value.splitlines() if line.startswith("project: ")), None)
+                    if scope(self.memory) != scope(text):
+                        self._history.clear()
+                        self.guide_history.clear()
                 self.memory = text.strip()
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
@@ -1137,7 +1149,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, direct_voice=False, bar=False, scoped=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, direct_voice=False, bar=False, scoped=False, learn=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1201,7 +1213,7 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        self.job = asyncio.create_task(self.plan(b, t, routine, learn=learn and user and key is None))
         return self.describe(t)
 
     def note_frames_held(self, reason):
@@ -1282,7 +1294,7 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
-    async def plan(self, b, t, routine=None):
+    async def plan(self, b, t, routine=None, *, learn=False):
         candidate = None
         try:
             await self.publish_tasks()
@@ -1305,6 +1317,13 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            if (learn and self.learning and routine is None and result.status == "done"
+                    and t.id in self.user_tasks and t.id not in self.stopped and not self.stopping):
+                # A failed optional extraction must never fail the completed task.
+                with suppress(Exception):
+                    note = await learning.extract(b.provider, t.title)
+                    if note and not self.stopping and self.current == t.id and t.id not in self.stopped:
+                        await self.emit("memory.proposed", task_id=t.id, proposal_id=uuid.uuid4().hex, **note)
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))

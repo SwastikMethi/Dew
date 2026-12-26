@@ -323,6 +323,7 @@ pub struct Client<T: Transport> {
     approval_commands: std::collections::HashSet<String>,
     pub(crate) last_confirmation: Option<String>,
     pub(crate) correction: Option<String>,
+    pub(crate) learning: bool,
     pub(crate) bar: bool,
     pub(crate) mic_active: bool,
     pub(crate) echo_protected: bool,
@@ -467,6 +468,7 @@ impl<T: Transport> Client<T> {
             correction: None,
             mic_active: false,
             echo_protected: false,
+            learning: false,
             bar: false,
             direct_voice: false,
             resume_voice: false,
@@ -536,6 +538,7 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
+        if self.learning { capabilities.push("memory.proposals".into()); }
         if self.routines_enabled() {
             capabilities.push("routines".into());
         }
@@ -660,10 +663,8 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_NACK, &nack)
     }
 
-    pub(crate) fn enable_conversation_context(&mut self) -> Result<(), String> {
-        self.send(ev::MEMORY_SET, &json!({
-            "text": "Use recent tasks in this session to resolve my follow-ups. Ask one brief clarification when a reference is ambiguous."
-        }))
+    pub(crate) fn enable_conversation_context(&mut self, notes: &[String]) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({"text": conversation_context(notes)}))
     }
 
     pub(crate) fn trace(&mut self, event: &str, text: &str) {
@@ -693,6 +694,10 @@ impl<T: Transport> Client<T> {
             } else { None };
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": self.direct_voice,
                 "verify_targets": true, "source": if voice { "voice" } else { "typed" }}));
+        }
+        if self.learning {
+            return self.send(ev::INPUT_TEXT_APPEND, &json!({"text":text, "terra_voice":self.direct_voice,
+                "source": if voice {"voice"} else {"typed"}}));
         }
         if self.direct_voice {
             return self.send(ev::INPUT_TEXT_APPEND, &json!({"text": text, "terra_voice": true}));
@@ -967,7 +972,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(task) if task.state == "done" && self.routines_enabled() => {
                 self.routine.clone_from(&task.routine);
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::MemoryProposed(_) | BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -1754,4 +1759,27 @@ fn user_takeover_cancels_replanning_before_input() {
     assert!(!c.settle_for_replan(&cmd));
     c.awaiting_replan = true;
     assert!(c.run(&cmd).unwrap_err().contains("User input during recovery"));
+}
+
+fn conversation_context(notes: &[String]) -> String {
+    let mut text = String::from("Use recent tasks in this session to resolve my follow-ups. Ask one brief clarification when a reference is ambiguous.");
+    let mut left = 2000 - text.chars().count();
+    for note in notes {
+        let size = note.chars().count() + 1;
+        if size <= left {
+            text.push('\n');
+            text.push_str(note);
+            left -= size;
+        }
+    }
+    text
+}
+
+#[test]
+fn context_keeps_history_and_only_complete_notes() {
+    let base = conversation_context(&[]);
+    assert!(base.starts_with("Use recent tasks"));
+    let full = conversation_context(&["短".repeat(1999-base.len()), "overflow".into()]);
+    assert_eq!(full.chars().count(), 2000);
+    assert!(full.ends_with('短'));
 }

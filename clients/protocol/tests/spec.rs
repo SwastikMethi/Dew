@@ -163,6 +163,7 @@ fn client_payloads_round_trip_with_every_field() {
     let s = spec();
     check::<SessionCreate>(&s, "SessionCreate");
     check::<Display>(&s, "Display");
+    check::<TerraTrace>(&s, "TerraTrace");
     check::<InputTextAppend>(&s, "InputTextAppend");
     check::<Empty>(&s, "Empty");
     check::<CommandResults>(&s, "CommandResults");
