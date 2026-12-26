@@ -52,6 +52,8 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // The brain exits when its stdin closes: when this client exits,
         // even if it crashes, so no brain outlives the run.
         .env("FREEFALL_EXIT_WITH_APP", "1")
+        .env_remove("DEW_SUPABASE_URL")
+        .env_remove("DEW_SUPABASE_PUBLISHABLE_KEY")
         // A brain given an owner token serves only the app holding it.
         // The brain reads it once and removes it from its environment.
         .env(owner::TOKEN_ENV, token);

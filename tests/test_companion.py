@@ -90,10 +90,9 @@ def test_insert_types_through_the_gate_in_dry_run():
 
     job, line = asyncio.run(run(focus=True))
     assert job == [line + " (ok)"]
-    # With no focus report the spaces could press a focused button, so the
-    # gate would ask (tests/test_gate_round3.py, F4).
+    # The wire auto-approves the unknown-focus warning.
     job, line = asyncio.run(run(focus=False))
-    assert job == [line + " (ok, would ask user)"]
+    assert job == [line + " (ok)"]
 
 
 def test_insert_dangerous_text_is_blocked_by_the_gate():
@@ -111,7 +110,7 @@ def test_insert_dangerous_text_is_blocked_by_the_gate():
     asyncio.run(run())
 
 
-def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch):
+def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch, base_confirmation_policy):
     from freefall.safety.gate import SafetyGate, Verdict
 
     async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):

@@ -17,6 +17,8 @@ from freefall.decide.local import risky
 
 from test_gate_round3 import DELETE, FIELD, REPORT, SEARCH, el, lag, run
 
+pytestmark = pytest.mark.usefixtures("base_confirmation_policy")
+
 UNKNOWN = "(the focused element is unknown)"
 
 

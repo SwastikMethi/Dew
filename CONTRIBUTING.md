@@ -22,20 +22,31 @@ py -3.12 -m venv .venv
 
 Keep Win32 calls behind platform checks. Test event encoding with a fake dispatcher, use synthetic frames, and bind local test servers to loopback only. The Swift app builds on macOS only.
 
-## The merge gate: `make ci`
+## Dew CI
 
-Nothing merges unless `make ci` passes. CI runs the same targets, one job per
-part, on every pull request (macOS and Linux; Windows runs the same pytest and
-cargo commands). It stops at the first problem:
+[The workflow](.github/workflows/ci.yml) runs on pushes to main and pull requests.
+Windows runs the Python suite and builds the Rust client. It tests the shared
+crates, exercises the WebView2 bar and runs each desktop test in its own process.
+The simulated Mac benchmark runs on Ubuntu with the protocol checks.
+Ubuntu also runs Ruff, the JavaScript syntax check and security scans.
 
-| Part | Target | What it checks |
-| --- | --- | --- |
-| Lint | `make ci-lint` | `ruff check`, `ruff format --check`, `cargo fmt --check`; mypy prints its error count (report only for now) |
-| Schema | `make ci-schema` | the protocol schema is valid, its examples validate, the brain's frames match it |
-| Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile (macOS) |
-| Rust | `make ci-rust` | `cargo clippy -D warnings` (also for the Windows backends), every client test |
-| Swift | `make ci-swift` | `swift build` and `swift test` (macOS only) |
-| Security | `make ci-security` | gitleaks on the full history; pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only); actionlint, zizmor and the workflow policy; the leak scan |
+Use the Windows development environment above. From the repository root, run
+
+~~~powershell
+python -m pytest -p no:cacheprovider --ignore=tests/bench/everyday_requests
+node --check clients/windows/terra/bar.js
+$env:FREEFALL_PYTHON = (Get-Command python).Source
+cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --exclude freefall-linux --all-targets -- -D warnings
+cargo test --locked --manifest-path clients/Cargo.toml --workspace --exclude freefall-linux -- --test-threads=1
+cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --lib terra_bridge -- --ignored --test-threads=1
+~~~
+
+The last command opens a test window and needs WebView2. The desktop tests
+require a disposable Windows session. Speech tests use simulated models.
+Check real GPU memory, recognition and playback separately on the target laptop.
+
+Manual runs also check the upstream MSI. The upstream multi-platform
+`make ci` target remains available for compatibility work.
 
 `make fmt` formats Python and Rust and applies the safe lint fixes. The tools
 are pinned and checksum-verified into `.tools/` by `scripts/ci/tools.sh`
@@ -69,10 +80,8 @@ changes, so every change goes through the same steps:
   from an outside pull request, we write it into our own tree with its
   tests, name the pull request in the commit and add its author as a
   co-author (`Co-authored-by`), so you keep the credit.
-- **The merge gate.** `make ci` must pass: lint, every test (offline, no
-  real screen or input), and the security checks above (secret scan on the
-  full history, known-vulnerability audit of every pinned dependency,
-  license and source checks, workflow policy).
+- **Dew CI.** Review any failures in the Windows tests, protocol checks,
+  lint, secret scans and dependency audits before merging.
 - **The safety gate holds.** It asks before sending a
   message or email, deleting, purchases and payments, and entering
   credentials. No answer within 60 s means no, a client with no screen
@@ -110,4 +119,4 @@ technology choice and the first tasks per OS: `clients/MONOREPO.md`.
 
 ## Style
 
-Python 3.11+, type hints, small modules, plain docstrings that say why. Run `make ci` before sending a change.
+Python 3.11+, type hints, small modules, plain docstrings that say why. Run the relevant Dew CI checks before sending a change.

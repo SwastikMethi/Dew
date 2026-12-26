@@ -19,7 +19,8 @@ async def groq_final(provider, pcm):
     import httpx
 
     try:
-        return await asyncio.wait_for(provider.transcribe(pcm, 16000), timeout=8)
+        async with asyncio.timeout(8):
+            return await provider.transcribe(pcm, 16000)
     except (TimeoutError, httpx.TimeoutException):
         raise TrialError("Groq timed out") from None
     except Exception as exc:

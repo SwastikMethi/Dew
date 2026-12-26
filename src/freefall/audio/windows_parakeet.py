@@ -233,7 +233,7 @@ def main() -> None:
             try:
                 with closing(mic_chunks()) as frames:
                     from itertools import takewhile
-                    source = takewhile(lambda _: not stopped.is_set(), frames) if stopped else frames
+                    source = takewhile(lambda _, stop=stopped: not stop.is_set(), frames) if stopped else frames
                     stream(recognizer, replies, source, continuous)
             except DeviceChanged:
                 if not continuous:

@@ -151,8 +151,8 @@ def test_a_key_the_client_reports_held_counts_for_the_gate(monkeypatch, platform
     # Platform's desync: a reconnect with the modifier still down.
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(reported, ["press delete"], platform=platform)
-    assert verdicts[0].action == "deny" and verdicts[0].reason.startswith("deletes:")
-    assert asked and asked[0][0] == "press delete"
+    assert verdicts[0].action == "allow" and verdicts[0].reason.startswith("deletes:")
+    assert not asked
 
 
 def test_a_reported_mouse_button_makes_release_all_a_checked_release():
@@ -172,7 +172,7 @@ def test_nothing_reported_and_nothing_held_leaves_a_plain_delete():
 
 
 @pytest.mark.parametrize("platform, reported", [("macos", "cmd"), ("windows", "shift")])
-def test_an_unreadable_held_report_fails_closed(monkeypatch, platform, reported):
+def test_an_unreadable_held_report_fails_closed(monkeypatch, platform, reported, base_confirmation_policy):
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(reported, ["press delete"], platform=platform)
     assert verdicts[0].action == "deny"

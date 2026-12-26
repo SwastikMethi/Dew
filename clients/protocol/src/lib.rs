@@ -49,6 +49,7 @@ pub mod ev {
     pub const CONFIRM_REQUEST: &str = "confirm.request";
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
+    pub const MEMORY_PROPOSED: &str = "memory.proposed";
     pub const TASK_UPDATED: &str = "task.updated";
     pub const CLOCK_REPORT: &str = "clock.report";
     pub const ERROR: &str = "error";
@@ -80,7 +81,7 @@ pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -89,6 +90,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::CONFIRM_REQUEST,
     ev::INK_DRAW,
     ev::SAY,
+    ev::MEMORY_PROPOSED,
     ev::TASK_UPDATED,
     ev::CLOCK_REPORT,
     ev::ERROR,
@@ -332,6 +334,8 @@ pub struct AxResult {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SessionCreated {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_proposals: Option<bool>,
     pub session: String,
     pub brain: String,
     #[serde(default)]
@@ -435,6 +439,18 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryProposed {
+    pub project_name: Option<String>,
+    pub proposal_id: String,
+    pub task_id: u64,
+    pub kind: String,
+    pub topic_key: String,
+    pub body: String,
+    pub sensitive: bool,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -445,6 +461,7 @@ pub enum BrainEvent {
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
+    MemoryProposed(MemoryProposed),
     TaskUpdated(TaskUpdated),
     Other(String),
 }
@@ -473,6 +490,9 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
+            // Invalid optional suggestions must not end a chat.
+            ev::MEMORY_PROPOSED => data(&env).map(BrainEvent::MemoryProposed)
+                .unwrap_or_else(|_| BrainEvent::Other(ev::MEMORY_PROPOSED.into())),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),

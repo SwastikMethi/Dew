@@ -36,7 +36,11 @@ class Telemetry:
             fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
             self._fh = os.fdopen(fd, "a", encoding="utf-8")
 
+    private_text = False
+
     def event(self, type_: str, **fields: Any) -> None:
+        if self.private_text:
+            fields = {k: v for k, v in fields.items() if isinstance(v, (bool, int, float))}
         if not self._fh:
             return
         rec = {"t": round(self.clock.now(), 4), "type": type_, **fields}

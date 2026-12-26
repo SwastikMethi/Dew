@@ -58,7 +58,7 @@ def test_the_floor_fires_for_ok_in_a_rust_client_dialog():
 
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])
-def test_ok_in_a_delete_dialog_asks_on_windows_and_linux(monkeypatch, platform):
+def test_ok_in_a_delete_dialog_asks_on_windows_and_linux(monkeypatch, platform, base_confirmation_policy):
     ran, asked = run(monkeypatch, elements(), 'press #2\ndone "deleted"\n', platform=platform)
     assert asked == [f'press #2 (button "OK" in dialog "{DIALOG}")']
     assert "press #2" not in ran

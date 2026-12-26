@@ -1,0 +1,5 @@
+# Verified SHA-256 checksums of tokenizer and frontend files.
+0c58031bc6c096715b4eb53d1af6841efec98348:scripts/setup_windows_stt.ps1:generic-api-key:18
+0c58031bc6c096715b4eb53d1af6841efec98348:scripts/setup_windows_stt.ps1:generic-api-key:28
+0c58031bc6c096715b4eb53d1af6841efec98348:scripts/setup_windows_tts.ps1:generic-api-key:17
+0c58031bc6c096715b4eb53d1af6841efec98348:scripts/setup_windows_tts.ps1:generic-api-key:18

@@ -285,6 +285,8 @@ def system_prompt(
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if not guide:
+        prompt += '\nFor multi-step tasks use note "..." to record concise verified facts, completed items and remaining work as you go. Review notes before repeating work.\n'
     if terra_bar and platform == "windows":
         prompt += """
 For say replies match the latest meaningful user turn in English, Hindi or natural Hinglish.

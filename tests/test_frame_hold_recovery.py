@@ -140,7 +140,7 @@ def test_a_hold_during_the_last_label_invalidates_that_commands_frame(monkeypatc
     asyncio.run(run())
 
 
-def test_approving_a_confirmation_after_a_hold_does_not_send_the_action(monkeypatch):
+def test_approving_a_confirmation_after_a_hold_does_not_send_the_action(monkeypatch, base_confirmation_policy):
     as_brain_host(monkeypatch, "macos")
 
     async def run():

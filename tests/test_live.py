@@ -1004,7 +1004,7 @@ async def next_of(sent, kind):
         assert k != "computer.commands", data  # nothing reaches the app first
 
 
-def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_it(monkeypatch):
+def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_it(monkeypatch, base_confirmation_policy):
     async def run():
         s, sent = live_confirm_session(monkeypatch)
         await s.live_start()
@@ -1098,7 +1098,7 @@ def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
     asyncio.run(run())
 
 
-def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch):
+def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch, base_confirmation_policy):
     async def run():
         s, sent = live_confirm_session(monkeypatch)
         await s.live_start()
@@ -1139,7 +1139,7 @@ def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch
     asyncio.run(run())
 
 
-def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch):
+def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch, base_confirmation_policy):
     """A cancelled Live tool lets go of the turn, then sends "stopped by the
     user"; a stalled provider socket must not hold stop for that send."""
     from freefall.server import session as session_mod

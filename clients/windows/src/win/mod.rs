@@ -4,6 +4,7 @@
 mod audio;
 pub(crate) mod doodle;
 pub(crate) mod bar;
+mod memory;
 pub mod ax;
 pub mod capture;
 pub mod input;

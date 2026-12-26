@@ -282,7 +282,7 @@ pub(crate) fn run() -> Result<(), String> {
             unsafe {
                 windows::Win32::Graphics::Dwm::DwmFlush().map_err(|e| e.to_string())?;
                 if !IsWindowVisible(overlay.0).as_bool() {
-                    return Err("Terra cursor could not be shown".into());
+                    return Err("Dew cursor could not be shown".into());
                 }
                 MagShowSystemCursor(false).ok().map_err(|e| e.to_string())?;
             }

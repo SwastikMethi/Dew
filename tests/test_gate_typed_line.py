@@ -102,7 +102,6 @@ def test_it_only_escalates(monkeypatch):
 
 
 def test_checking_twice_is_the_same(monkeypatch):
-    # The server's gate runs ordered_verdict before its own finalize does.
     as_brain_host(monkeypatch, "macos")
     g = SafetyGate(platform="macos")
     g.typed_line = "su"

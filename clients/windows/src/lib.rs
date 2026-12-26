@@ -162,7 +162,7 @@ fn real(
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     if frontend.is_some() && target.is_some_and(|t| t.pid == std::process::id()) {
-        return Err("Select an app outside Terra".into());
+        return Err("Select an app outside Dew".into());
     }
     let mut frontend = frontend;
     if let (Some(ui), Some(binding)) = (&mut frontend, target) {

@@ -314,7 +314,7 @@ async def _refused(ws, work, line):
     assert "denied" in (await work)[-1]
 
 
-def test_direct_pixel_click_on_send_asks_with_the_local_decider():
+def test_direct_pixel_click_on_send_asks_with_the_local_decider(base_confirmation_policy):
     # A direct command (MCP act, Live act) has no task words for the offline
     # decider to score: the element under the point is what the gate reads.
     async def run():
@@ -332,7 +332,7 @@ def test_direct_pixel_click_on_send_asks_with_the_local_decider():
     asyncio.run(run())
 
 
-def test_direct_click_waits_for_the_table_of_its_frame():
+def test_direct_click_waits_for_the_table_of_its_frame(base_confirmation_policy):
     # The client sends the table just after the frame. A direct click judged
     # against the older table (no Send in it) ran without asking.
     async def run():
@@ -347,7 +347,7 @@ def test_direct_click_waits_for_the_table_of_its_frame():
     asyncio.run(run())
 
 
-def test_direct_click_in_a_dialog_an_earlier_line_opened_asks():
+def test_direct_click_in_a_dialog_an_earlier_line_opened_asks(base_confirmation_policy):
     # The batch's first line opens "Send this message?"; its Confirm is judged
     # against the table read after that line, not the one the batch began with.
     async def run():

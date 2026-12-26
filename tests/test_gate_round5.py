@@ -26,6 +26,8 @@ from test_brain import make
 from test_elements import payload
 from test_gate_round3 import DELETE, REPORT, SEARCH, el, run
 
+pytestmark = pytest.mark.usefixtures("base_confirmation_policy")
+
 UNKNOWN = "(the focused element is unknown)"
 BACKTAB, ESCAPE = "\x19", "\x1b"
 

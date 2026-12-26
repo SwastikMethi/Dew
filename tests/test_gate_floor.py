@@ -19,6 +19,8 @@ decider returning the same low scores. No real model is called.
 """
 
 import asyncio
+
+import pytest
 import json
 
 from freefall.commands import parse_line
@@ -31,6 +33,8 @@ from test_brain import make
 from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
+
+pytestmark = pytest.mark.usefixtures("base_confirmation_policy")
 
 LEVELS = 5  # SafetyGate default: the fake decider's score is out of LEVELS - 1
 

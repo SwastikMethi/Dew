@@ -227,7 +227,7 @@ impl WinInput {
         let takeover = super::doodle::takeover_count();
         if bar_active {
             if super::bar::owns_foreground() {
-                return Err("Drive stopped because Terra has focus".into());
+                return Err("Drive stopped because Dew has focus".into());
             }
             let mut point = POINT::default();
             unsafe { GetCursorPos(&mut point).map_err(|e| e.to_string())?; }
@@ -242,7 +242,7 @@ impl WinInput {
                 }
             }
         } else if events.iter().any(|e| matches!(e, PlannedEvent::MouseMove { .. })) {
-            self.doodle.prepare().map_err(|e| format!("Terra pointer: {e}"))?;
+            self.doodle.prepare().map_err(|e| format!("Dew pointer: {e}"))?;
         }
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(

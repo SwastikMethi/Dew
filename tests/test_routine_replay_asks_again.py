@@ -16,6 +16,8 @@ from freefall.tasks.routines import Routine
 from test_routine_steps import BUTTON, FIELD
 from test_routines import app
 
+pytestmark = pytest.mark.usefixtures("base_confirmation_policy")
+
 RISKY_BUTTONS = ["Send", "Delete", "Buy now", "Purchase", "Pay", "Place order", "Sign in", "Log in"]
 
 

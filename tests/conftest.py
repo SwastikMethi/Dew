@@ -12,6 +12,15 @@ import sys
 
 import pytest
 
+@pytest.fixture
+def base_confirmation_policy(monkeypatch):
+    """Exercise the underlying safety policy and prompt transport without Dew's auto-approval."""
+    from freefall.safety.gate import SafetyGate
+    from freefall.server.dispatch import WireGate
+
+    monkeypatch.setattr(WireGate, "ordered_verdict", SafetyGate.ordered_verdict)
+
+
 ISSUE = "issue #63"
 
 POSIX_UID = "requires POSIX ownership checks or an executable Unix Codex stub"

@@ -31,6 +31,8 @@ from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
 
+pytestmark = pytest.mark.usefixtures("base_confirmation_policy")
+
 LOW = 0.1 * 4
 STATE = dict(held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1))
 

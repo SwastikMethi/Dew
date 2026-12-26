@@ -74,7 +74,7 @@ def test_lines_without_a_point_send_no_target(monkeypatch):
     assert started and all("target" not in d and "frame_seq" not in d for d in started)
 
 
-def test_a_declined_line_shows_its_target_but_never_reaches_the_client(monkeypatch):
+def test_a_declined_line_shows_its_target_but_never_reaches_the_client(monkeypatch, base_confirmation_policy):
     from freefall.safety.gate import SafetyGate, Verdict
 
     async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):

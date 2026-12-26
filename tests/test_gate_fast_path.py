@@ -470,7 +470,7 @@ def test_a_fast_line_whose_ax_focus_fails_is_checked_again_and_resent(monkeypatc
     assert ran[0] == 'type #1 "Jev"'
 
 
-def test_a_fast_line_whose_recheck_asks_is_not_resent_when_declined(monkeypatch):
+def test_a_fast_line_whose_recheck_asks_is_not_resent_when_declined(monkeypatch, base_confirmation_policy):
     # The decider now scores it risky; the test declines the confirmation.
     sent = []
 
@@ -505,7 +505,7 @@ def test_brain_pixel_lines_all_wait_for_the_decider(monkeypatch):
     assert len(risk) == 3
 
 
-def test_brain_still_asks_before_send(monkeypatch):
+def test_brain_still_asks_before_send(monkeypatch, base_confirmation_policy):
     ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "hi"\npress #3\ndone "sent"\n'))
     assert risk == ["Proposed action: press #3"]
     assert "press #3" not in ran  # the floor asked and the test refused

@@ -21,6 +21,8 @@ fn interrupted(esc: u64) -> bool {
 
 pub fn dictate(worker: &Mutex<Option<ParakeetWorker>>) -> Result<String, String> {
     #[cfg(test)]
+    let _ = worker;
+    #[cfg(test)]
     if tests::SCRIPT.with(|s| !s.borrow().is_empty()) {
         let words = tests::SCRIPT
             .with(|s| s.borrow_mut().pop_front())

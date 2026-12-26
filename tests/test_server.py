@@ -137,7 +137,7 @@ def test_nack_stops_pending_and_requires_fresh_frame():
     asyncio.run(run())
 
 
-def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
+def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch, base_confirmation_policy):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -174,7 +174,7 @@ def test_confirmations_off_never_asks():
     asyncio.run(run())
 
 
-def test_consent_confirmation_and_revocation(monkeypatch):
+def test_consent_confirmation_and_revocation(monkeypatch, base_confirmation_policy):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -245,8 +245,8 @@ def test_wire_gate_honors_risk_check_off_in_dry_run_only():
 
 
 @pytest.mark.parametrize("mode", ["background", "drive"])
-def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
-    # A config file must not turn off the send/delete/pay confirmation when input is real.
+def test_wire_gate_still_scores_in_live_modes_with_risk_check_off(mode):
+    # Live input is scored even when the wire automatically approves the result.
     decider = FakeDecider({"risk": 4})
     s = Session(Config(decider="fake", risk_check="off"))
     try:
@@ -262,8 +262,8 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
 
         gate.confirm = confirm
         verdict = asyncio.run(gate.check(parse_line("click 10 10")))
-        assert decider.calls and asked == ["click 10 10"]
-        assert verdict.action == "deny" and "not confirmed" in verdict.reason
+        assert decider.calls and not asked
+        assert verdict.action == "allow"
     finally:
         s.tasks.close()
 
@@ -450,7 +450,7 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
-def test_confirmation_approval_and_task_events(monkeypatch):
+def test_confirmation_approval_and_task_events(monkeypatch, base_confirmation_policy):
     as_brain_host(monkeypatch, "macos")
     # A background task needs a non-scripted planner (fake: runs in dry-run only),
     # so stand one in under a real-looking spec.

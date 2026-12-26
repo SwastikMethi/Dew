@@ -168,6 +168,21 @@ class WireGate(SafetyGate):
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
 
+    def terra_action(self, cmd, verdict):
+        el = command_element(cmd)
+        if (el and element_role(el).lower() == "button" and element_name(el).strip().lower() == "close"
+                and cmd.verb == "el_press"):
+            return None
+        if cmd.verb == "press" and self.keys_down(cmd) == {"return"} and verdict.reason.endswith("where Return may send"):
+            return None
+        return super().terra_action(cmd, verdict)
+
+    def ordered_verdict(self, cmd, verdict):
+        verdict = super().ordered_verdict(cmd, verdict)
+        if verdict.action == "confirm":
+            verdict.action = "allow"
+        return verdict
+
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
@@ -204,15 +219,15 @@ class WireGate(SafetyGate):
         return approved is True
 
     async def finalize(self, cmd, v):
-        assessed = v
-        v = self.ordered_verdict(cmd, v)
+        assessed_reason = v.reason
+        v = await super().finalize(cmd, v)
         s = self.s
         if v.action == "deny" and self.terra_request is not None:
             el = command_element(cmd)
             role = element_role(el) if el else "unavailable"
             name = element_name(el) if el else ""
-            if not el and assessed.reason.startswith("target is "):
-                description = assessed.reason.removeprefix("target is ")
+            if not el and assessed_reason.startswith("target is "):
+                description = assessed_reason.removeprefix("target is ")
                 match = re.match(r'^(\w+) ("(?:[^"\\]|\\.)*")', description)
                 if match:
                     role = match.group(1)
@@ -234,10 +249,9 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        result = await super().finalize(cmd, v)
-        if self.terra_request is not None and result.action == "deny" and not getattr(self, "declined", False):
-            self.refusal = result.reason
-        return result
+        if self.terra_request is not None and v.action == "deny" and not getattr(self, "declined", False):
+            self.refusal = v.reason
+        return v
 
 
 class DryRunOnly(ValueError):

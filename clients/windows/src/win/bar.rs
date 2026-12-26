@@ -53,7 +53,7 @@ unsafe fn fill_picker(menu: HMENU, picker: Picker, mode: usize, app: &str, apps:
             let _ = AppendMenuW(menu, checked(cloud), 7, w!("Cloud AI voice (send replies to OpenAI)"));
             let _ = AppendMenuW(menu, checked(!interruptible), 8, w!("Take turns"));
             let _ = AppendMenuW(menu, checked(interruptible), 9, w!("Interrupt by voice (/talk, echo control required)"));
-            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Terra"));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Dew"));
         }
     }
 }
@@ -97,7 +97,7 @@ pub(super) fn avoid(point: POINT) -> Result<(), String> {
                 Some(&mut result),
             );
             if covers() {
-                return Err("Terra is covering this target".into());
+                return Err("Dew is covering this target".into());
             }
         }
     }
@@ -458,6 +458,7 @@ fn bar_display_leaves_english_and_numbers_intact() {
 
 mod terra;
 struct Bar {
+    account: super::memory::Account,
     view: Option<terra::View>,
     hwnd: HWND,
     mic: HWND,
@@ -576,11 +577,12 @@ impl Bar {
                 task,
                 0x1501,
                 Some(WPARAM(1)),
-                Some(LPARAM(w!("Ask Terra").as_ptr() as isize)),
+                Some(LPARAM(w!("Ask Dew").as_ptr() as isize)),
             );
             SendMessageW(task, 0x00c5, Some(WPARAM(2000)), None);
             Ok(Self {
                 view: None,
+                account: Default::default(),
                 hwnd,
                 mic: button(w!("Mic"), MIC)?,
                 models: button(w!("Speech recognition"), MODEL)?,
@@ -610,7 +612,7 @@ impl Bar {
                 field: CreateSolidBrush(INPUT),
                 phase: 0,
                 task,
-                status: child(hwnd, w!("STATIC"), w!("Terra"), WINDOW_STYLE(13), STATUS)?,
+                status: child(hwnd, w!("STATIC"), w!("Dew"), WINDOW_STYLE(13), STATUS)?,
                 scope: button(w!("Drive"), MODE)?,
                 reply: child(
                     hwnd,
@@ -823,6 +825,7 @@ impl Bar {
     }
 
     fn toggle(&mut self) {
+        if self.expanded { self.account.dismiss(); }
         self.expanded = !self.expanded;
         self.transition = (self.view.is_none() && motion_enabled()).then(|| (std::time::Instant::now(), self.expanded));
         if self.transition.is_some() {
@@ -972,6 +975,7 @@ impl Bar {
     }
 
     fn start(&mut self, mic: bool) {
+        self.account.dismiss();
         if !self.idle() {
             return;
         }
@@ -1054,6 +1058,7 @@ impl Bar {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let port = freefall_client_core::transport::loopback_addr(&args.brain).ok().map(|a| a.port());
+        let learning = self.account.learning();
         let interruptible = self.interruptible;
         let voice = self.voice.clone();
         let cancelled = stop.clone();
@@ -1090,7 +1095,9 @@ impl Bar {
             let frontend = crate::WindowFrontend {
                 stop: task_stop,
                 events: Box::new(move |e| {
-                    if let FrontendEvent::CheckInterrupt(check) = e {
+                    if let FrontendEvent::Learning(tx) = e {
+                        let _ = tx.send(learning);
+                    } else if let FrontendEvent::CheckInterrupt(check) = e {
                         let _ = check.send(interruptible);
                     } else if let FrontendEvent::TaskFinished(id) = e {
                         if port.and_then(|p| needs_reply(p, id)) == Some(true) {
@@ -1148,6 +1155,7 @@ impl Bar {
     }
 
     fn cancel(&mut self) {
+        self.account.dismiss();
         super::doodle::takeover();
         self.follow.take();
         if let Some((stop, _, _)) = &self.job {
@@ -1164,7 +1172,29 @@ impl Bar {
         self.layout();
     }
 
+    fn reset_chat(&mut self) {
+        if self.job.is_some() || self.consent.is_some() {
+            if let Some(cancel) = &self.playback { cancel.store(true, Ordering::Release); }
+            self.cancel();
+        } else {
+            set(self.status, "Ready");
+        }
+        self.activity.clear();
+        self.question = false;
+        self.preview = false;
+        self.edit_after_pause = false;
+        self.app.clear();
+        set(self.scope, &self.scope_label());
+        set(self.task, "");
+        set(self.reply, "");
+        set(self.send, "Send");
+        self.layout();
+    }
+
     fn tick(&mut self) {
+        let epoch = self.account.epoch;
+        self.account.poll();
+        if epoch != self.account.epoch { self.reset_chat(); }
         self.phase = (self.phase + 1) % 240;
         if self.job.is_some() || self.loading.is_some() {
             unsafe {
@@ -1222,6 +1252,14 @@ impl Bar {
                 self.preview = false;
             }
             match update {
+                Update::Event(FrontendEvent::Learning(_)) => {}
+                Update::Event(FrontendEvent::Proposal(p)) => {
+                    if self.consent.is_none() && self.account.propose(p) {
+                        self.expanded = true;
+                        self.layout();
+                    }
+                }
+                Update::Event(FrontendEvent::Recall(request, tx)) => self.account.recall(request, tx),
                 Update::Event(FrontendEvent::Scope(app)) => {
                     self.app = app;
                     self.layout();
@@ -1513,7 +1551,7 @@ fn create() -> Result<HWND, String> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT,
             class,
-            w!("Terra"),
+            w!("Dew"),
             WS_POPUP,
             30,
             30,
@@ -1535,12 +1573,12 @@ fn install_hints(bar: &Bar) {
         let Ok(tip) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, None,
             WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),0,0,0,0,Some(bar.hwnd),None,None,None) else { return };
         for (child, text) in [
-            (bar.mic,w!("Start, pause or resume the mic. During speech, interrupt Terra.")),
+            (bar.mic,w!("Start, pause or resume the mic. During speech, interrupt Dew.")),
             (bar.models,w!("Speech recognition: choose Turbo or Shunya")),
             (bar.scope,w!("Choose mode and app. Drive controls the primary screen.")),
             (bar.expand,w!("Type a command (Ctrl+K)")),
             (bar.stop,w!("Stop the session or decline sharing")),
-            (bar.status,w!("Drag to move Terra")),
+            (bar.status,w!("Drag to move Dew")),
         ] {
             let info = TTTOOLINFOW {
                 cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
@@ -1566,6 +1604,7 @@ pub fn run() -> Result<(), String> {
         }
         let mut bar = Bar::new(hwnd)?;
         bar.view = terra::View::open(hwnd).map_err(|e| eprintln!("Using native bar: {e}")).ok();
+        if bar.view.is_some() { bar.account = super::memory::Account::configured(); }
         install_hints(&bar);
         bar.load_model(super::audio::preferred());
         bar.layout();

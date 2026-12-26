@@ -274,13 +274,22 @@ def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
         await client_says(s, "client.state", sent, held=[], frontmost_app=None, pointer={"x": 10, "y": 10})
         await client_says(s, "input.text.append", sent, text="show me a dry run")
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
-        # A gated action in background mode for a target-bound client: confirm.request, then denial.
-        # (Deleting asks; holding keys no longer does.)
+        # WireGate automatically approves actions flagged for confirmation.
         s.mode, s.modes, s.target_app = "background", {"dry-run", "background"}, "FixtureApp"
         used.append(confirmed_combo(s))
         work = asyncio.create_task(s.call("act", lines=[used[-1]]))
-        await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
+        await drive(s, ws, sent, lambda ev: ev["type"] == "computer.commands")
         await asyncio.wait_for(work, 15)
+        assert not any(f["type"] == "confirm.request" for f in ws.text)
+        # Exercise the explicit prompt transport independently of automatic approval.
+        from freefall.commands import parse_line
+        from freefall.server.dispatch import WireGate
+
+        gate = WireGate(s, None)
+        cmd = parse_line(used[-1])
+        prompt = asyncio.create_task(gate.ask(cmd, gate.rule_check(cmd)))
+        await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
+        assert await asyncio.wait_for(prompt, 15) is False
         await client_says(
             s,
             "ax.elements",

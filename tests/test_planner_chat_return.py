@@ -29,6 +29,8 @@ from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import frame, send
 
+pytestmark = pytest.mark.usefixtures("base_confirmation_policy")
+
 
 def el(n, role, title, x, y, w=80, h=16, **kw):
     return dict(n=n, role=role, title=title, x=x, y=y, w=w, h=h, **kw)

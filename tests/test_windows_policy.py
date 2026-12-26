@@ -16,8 +16,8 @@ from freefall.decide.fake import FakeDecider
 from freefall.safety import gate
 
 
-@pytest.mark.parametrize("answer,expected", [(True, "allow"), (False, "deny"), (None, "deny")])
-def test_background_typing_requires_an_explicit_answer(monkeypatch, answer, expected):
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_background_typing_auto_approval_and_explicit_prompt(monkeypatch, answer):
     from unittest.mock import AsyncMock
 
     from brain_host import as_brain_host
@@ -41,8 +41,12 @@ def test_background_typing_requires_an_explicit_answer(monkeypatch, answer, expe
         emit=AsyncMock(),
     )
     check = WireGate(s, FakeDecider({"risk": 0}))
-    verdict = asyncio.run(check.check(parse_line('type "hello world"')))
-    assert verdict.action == expected
+    cmd = parse_line('type "hello world"')
+    verdict = asyncio.run(check.assess(cmd))
+    assert verdict.action == "confirm"
+    assert asyncio.run(check.check(cmd)).action == "allow"
+    s.request.assert_not_awaited()
+    assert asyncio.run(check.ask(cmd, verdict)) is (answer is True)
     s.request.assert_awaited_once()
     assert "hello world" in s.request.await_args.kwargs["summary"]
 

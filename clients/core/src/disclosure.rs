@@ -214,6 +214,7 @@ mod tests {
 
     fn created(provider: &str, decider: &str, stt: &str, voice_local: bool) -> SessionCreated {
         SessionCreated {
+            memory_proposals: None,
             session: "s".into(),
             brain: "freefall/0.2".into(),
             provider: Some(provider.into()),

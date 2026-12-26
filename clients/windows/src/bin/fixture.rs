@@ -121,7 +121,7 @@ mod app {
             };
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST,
                 class,
                 w!("Freefall Fixture"),
                 WS_POPUP | WS_BORDER | WS_VISIBLE,

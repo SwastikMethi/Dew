@@ -412,18 +412,23 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
 
     // Private mode drive: a point far outside the fixture's window is refused
     // before anything is sent (the fixture sits at 120,120, 440x200).
-    let away = [
-        PlannedEvent::MouseMove { x: 5.0, y: 5.0 },
-        PlannedEvent::MouseDown {
-            button: freefall_client_core::lines::Button::Left,
-        },
-    ];
-    assert!(
-        b.input
-            .post(&away, Mode::Drive, Some(target))
-            .unwrap_err()
-            .contains("off_target_window")
-    );
+    // The integration harness cannot start the standalone --terra-pointer helper.
+    // Position the cursor directly so the real click guard runs before any input.
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    let mut original = POINT::default();
+    // SAFETY: valid output pointer and screen coordinates on the test desktop.
+    unsafe {
+        GetCursorPos(&mut original).unwrap();
+        SetCursorPos(5, 5).unwrap();
+    }
+    let away = [PlannedEvent::MouseDown {
+        button: freefall_client_core::lines::Button::Left,
+    }];
+    let result = b.input.post(&away, Mode::Drive, Some(target));
+    // SAFETY: restore the test desktop position before asserting the result.
+    unsafe { SetCursorPos(original.x, original.y).unwrap() };
+    assert_eq!(result.unwrap_err(), "off_target_window");
     assert!(b.input.held().is_empty(), "nothing went down");
 }
 

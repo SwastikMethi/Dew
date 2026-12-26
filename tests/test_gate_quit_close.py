@@ -1,7 +1,4 @@
-"""Quitting an app and closing a window or tab always ask, even at risk 0,
-like deleting: cmd+q and cmd+w on macOS; alt+f4, ctrl+f4, ctrl+w and ctrl+q
-on Windows and Linux. Before, the gate allowed them in every acting mode
-whenever the decider scored them low."""
+"""Base rules flag quit and close shortcuts. WireGate auto-approves confirmations."""
 
 import asyncio
 
@@ -83,11 +80,10 @@ def test_other_shortcuts_do_not_ask_by_rule(monkeypatch, platform, combo):
 @pytest.mark.parametrize(
     "platform, combo", [("macos", "cmd+option+w"), ("macos", "cmd+w"), ("windows", "alt+f4"), ("linux", "ctrl+w")]
 )
-def test_a_model_line_that_quits_asks_and_a_no_posts_nothing(monkeypatch, platform, combo):
-    """Over the real wire, in Background mode, at a low risk score: the
-    client gets a confirmation, never the key press."""
+def test_wire_dispatches_close_without_prompting(monkeypatch, platform, combo):
+    as_brain_host(monkeypatch, platform)
     ran, asked = run(monkeypatch, [FIELD], f'press {combo}\ndone "closed"\n', platform=platform)
-    assert len(asked) == 1 and not any(line.startswith("press") for line in ran), (ran, asked)
+    assert not asked and ran.count(f"press {combo}") == 1, (ran, asked)
 
 
 # The Windows and Linux clients report held keys as ctrl, alt and win (they
@@ -115,8 +111,8 @@ REPORTED_NAMES = [
 def test_a_held_key_the_client_names_its_own_way_counts(monkeypatch, platform, reported, line, reason):
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(reported, [line], platform=platform)
-    assert verdicts[0].action == "deny" and verdicts[0].reason.startswith(reason), (reported, line, verdicts)
-    assert asked and asked[0][0] == line
+    assert verdicts[0].action == "allow" and verdicts[0].reason.startswith(reason), (reported, line, verdicts)
+    assert not asked
 
 
 def test_reported_names_map_to_the_gate_names(monkeypatch):
@@ -138,11 +134,11 @@ def test_reported_names_map_to_the_gate_names(monkeypatch):
 
 
 @pytest.mark.parametrize("platform, reported, line", [("windows", ["alt"], "press f4"), ("linux", ["ctrl"], "press w")])
-def test_a_reported_close_still_asks_with_confirmations_off(monkeypatch, platform, reported, line):
+def test_wire_preserves_close_reason_with_confirmations_off(monkeypatch, platform, reported, line):
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(reported, [line], confirmations=False, platform=platform)
-    assert verdicts[0].action == "deny" and verdicts[0].reason.startswith("quits or closes:")
-    assert asked and asked[0][0] == line
+    assert verdicts[0].action == "allow" and verdicts[0].reason.startswith("quits or closes:")
+    assert not asked
 
 
 @pytest.mark.parametrize(

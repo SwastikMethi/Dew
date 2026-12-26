@@ -216,6 +216,9 @@ pub enum FrontendEvent {
     Scope(String),
     Reply(String),
     TaskFinished(u64),
+    Learning(std::sync::mpsc::Sender<bool>),
+    Proposal(crate::protocol::MemoryProposed),
+    Recall(String, std::sync::mpsc::Sender<Result<Vec<String>, String>>),
     CheckInterrupt(std::sync::mpsc::Sender<bool>),
     PrepareSpeech(String),
     Speak {
@@ -251,7 +254,7 @@ pub fn run_with_frontend(
         && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1")
         && hooks.owner_token.is_none()
     {
-        return Err("Terra requires the verified bundled brain. Close any other Freefall session.".into());
+        return Err("Dew requires the verified bundled brain. Close any other Freefall session.".into());
     }
     if a.mode == Mode::Drive {
         if !cfg!(windows)
@@ -286,7 +289,13 @@ pub fn run_with_frontend(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if cfg!(windows) && verified && !a.fake && frontend.is_some() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        notify(&mut frontend, FrontendEvent::Learning(tx));
+        c.learning = rx.try_recv().unwrap_or(false);
+    }
     let created = c.start(Duration::from_secs(5))?;
+    c.learning &= created.memory_proposals == Some(true);
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -316,9 +325,6 @@ pub fn run_with_frontend(
         && (frontend.is_some() || std::env::var("FREEFALL_FOLLOW_UP").as_deref() == Ok("1"));
     if frontend.is_some() && !interactive {
         return Err("The voice bar requires the verified bundled brain".into());
-    }
-    if frontend.is_some() {
-        c.enable_conversation_context()?;
     }
     let mut request = text.clone();
     let mut talk = interactive && text == "/talk";
@@ -375,6 +381,7 @@ pub fn run_with_frontend(
         c.routine = None;
         // The verified Terra brain uses this request path for its voice confirmation rules.
         c.direct_voice = (voice && portable) || bar_voice_policy;
+        if !refresh_context(&mut c, &mut frontend, &request)? { return Ok(()); }
         c.send_request(&request, voice)?;
         let spoken = voice;
         voice = talk;
@@ -531,6 +538,18 @@ pub fn run_with_frontend(
 
 type Frontend<'a> = Option<&'a mut dyn FnMut(FrontendEvent)>;
 
+fn refresh_context<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, request: &str) -> Result<bool, String> {
+    if let Some(events) = frontend {
+        let (tx, rx) = std::sync::mpsc::channel();
+        events(FrontendEvent::Recall(request.into(), tx));
+        let notes = rx.recv_timeout(Duration::from_millis(1500)).unwrap_or_else(|_| Ok(Vec::new()))?;
+        c.poll_user()?;
+        if c.stopped() { return Ok(false); }
+        c.enable_conversation_context(&notes)?;
+    }
+    Ok(true)
+}
+
 fn notify(frontend: &mut Frontend<'_>, event: FrontendEvent) {
     if let Some(events) = frontend { events(event); }
 }
@@ -683,7 +702,14 @@ fn drive_talk<T: Transport>(
                     listening(frontend, pause);
                 }
                 Some(VoiceEvent::Transcript(words, generation, _, display)) if !words.trim().is_empty() => {
-                    break (words, generation, display);
+                    match checked_words(&words) {
+                        Ok(Some(words)) => break (words, generation, display),
+                        Ok(None) => return Ok(()),
+                        Err(_) => {
+                            c.accept_voice(generation);
+                            report(frontend, output, "Speech unclear. Please repeat.".into());
+                        }
+                    }
                 }
                 Some(VoiceEvent::Transcript(_, generation, _, _)) => {
                     c.accept_voice(generation);
@@ -740,6 +766,7 @@ fn drive_talk<T: Transport>(
             Some(previous) => format!("Interrupted request: {previous}\nLatest instruction: {words}\nUse the current screen and avoid repeating completed actions. The latest instruction takes precedence."),
             None => words.clone(),
         };
+        if !refresh_context(c, frontend, &words)? { return Ok(()); }
         c.send_request(&request, true)?;
         let start = Instant::now();
         let mut streamed = 0;
@@ -1114,9 +1141,16 @@ fn listen<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend<'_>, pause: &
                     notify(frontend, FrontendEvent::Notice("Speech unclear. Please repeat.".into()));
                 }
                 Some(VoiceEvent::Transcript(words, generation, _, shown)) => {
-                    display = shown;
                     c.accept_voice(generation);
-                    if !c.voice_pending() || stop_voice(&words) { break checked_words(&words)?; }
+                    if !c.voice_pending() || stop_voice(&words) {
+                        match checked_words(&words) {
+                            Ok(words) => {
+                                display = shown;
+                                break words;
+                            }
+                            Err(_) => notify(frontend, FrontendEvent::Notice("Speech unclear. Please repeat.".into())),
+                        }
+                    }
                 }
                 _ if !ready && start.elapsed() >= Duration::from_secs(90) => return Err("Speech recognition timed out".into()),
                 _ => std::thread::sleep(Duration::from_millis(25)),
@@ -1157,11 +1191,24 @@ fn checked_words(words: &str) -> Result<Option<String>, String> {
     if stop_voice(words) {
         return Ok(None);
     }
-    if words.chars().any(char::is_control) || words.len() > 2000 {
+    let mut previous = None;
+    let mut repeated = 0;
+    if words.len() > 2000 || words.chars().any(|ch| {
+        repeated = if ch.is_alphabetic() && previous == Some(ch) { repeated + 1 } else { 0 };
+        previous = Some(ch);
+        ch.is_control() || repeated >= 11
+    }) {
         return Err("Unusable speech transcript".into());
     }
 
     Ok(Some(words.to_string()))
+}
+
+#[test]
+fn voice_transcripts_reject_runaway_letters_but_accept_short_corrections() {
+    assert!(checked_words(&format!("चलाओ{}", "ग".repeat(60))).is_err());
+    assert_eq!(checked_words("gta6").unwrap().as_deref(), Some("gta6"));
+    assert_eq!(checked_words("weather").unwrap().as_deref(), Some("weather"));
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -1199,6 +1246,7 @@ fn wait_for_task<T: Transport>(
     let mut last_frame = Duration::ZERO;
     let mut playing: Option<Playback> = None;
     let mut active_task = None;
+    let mut proposal = None;
     let mut cancelled = None;
     let mut failure = None;
     loop {
@@ -1238,6 +1286,10 @@ fn wait_for_task<T: Transport>(
                 && active_task.is_some() && failure.is_none() && c.said.len() == 1 => {
                 notify(frontend, FrontendEvent::PrepareSpeech(c.said[0].clone()));
             }
+            Some(BrainEvent::MemoryProposed(p)) if c.learning && p.task_id > 0 &&
+                active_task.as_ref().and_then(serde_json::Value::as_u64) == Some(p.task_id) => {
+                proposal = Some(p);
+            }
             Some(BrainEvent::TaskUpdated(t)) => {
                 if t.state == "active" && expected_title.is_none_or(|title| title == t.title) && active_task.is_none() {
                     active_task = Some(t.task_id.clone());
@@ -1252,6 +1304,10 @@ fn wait_for_task<T: Transport>(
                             if !c.results.is_empty() && c.results.iter().all(|result| result.ok &&
                                 result.observed.as_ref().and_then(|v| v.get("verified")).and_then(|v| v.as_bool()) == Some(true)) {
                                 notify(frontend, FrontendEvent::Progress("Done".into()));
+                            }
+                            if failure.is_none() && cancelled.is_none() && c.results.iter().all(|r| r.ok)
+                                && let Some(p) = proposal.take() {
+                                notify(frontend, FrontendEvent::Proposal(p));
                             }
                             if let Some(id) = t.task_id.as_u64() {
                                 notify(frontend, FrontendEvent::TaskFinished(id));
@@ -1669,6 +1725,7 @@ mod tests {
                 Ok(Some(match self.0.fetch_add(1, Ordering::SeqCst) {
                     0 => VoiceEvent::Ready { echo_cancelled: false },
                     1 => { std::thread::sleep(Duration::from_secs(13)); VoiceEvent::Idle },
+                    2 => VoiceEvent::Transcript(format!("चलाओ{}", "ग".repeat(60)), 0, false, None),
                     _ => VoiceEvent::Transcript("stop listening".into(), 0, false, None),
                 }))
             }
@@ -1682,8 +1739,10 @@ mod tests {
         let (mut backends, _) = fakes::backends(None);
         backends.input = Box::new(Voice(count.clone()));
         let mut c = Client::new(ClientConfig::new("test"), crate::transport::mem_pair().0, backends);
-        drive_talk(&mut c, Duration::from_secs(1), &mut |_| {}, &mut None, &mut Pause::default()).unwrap();
-        assert!(count.load(Ordering::SeqCst) >= 3);
+        let mut messages = Vec::new();
+        drive_talk(&mut c, Duration::from_secs(1), &mut |message| messages.push(message), &mut None, &mut Pause::default()).unwrap();
+        assert!(messages.iter().any(|message| message == "Speech unclear. Please repeat."));
+        assert!(count.load(Ordering::SeqCst) >= 4);
     }
 
     #[test]
@@ -1817,6 +1876,36 @@ mod tests {
             let started = Instant::now();
             let result = wait_for_task(&mut c, expected, None, Duration::from_secs(2), || started.elapsed(), &mut |_| {}, &mut None);
             assert_eq!(result, Err(reason.into()));
+        }
+    }
+
+    #[test]
+    fn proposals_require_negotiation_and_the_completed_active_turn() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        for (enabled, id, state, count) in [(true,1,"done",1),(false,1,"done",0),(true,2,"done",0),(true,1,"stopped",0)] {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            c.learning = enabled;
+            let note = json!({"proposal_id":"a".repeat(32),"task_id":id,"body":"Keep replies short",
+                              "kind":"preference","topic_key":"reply_length","sensitive":false});
+            for (i,(kind,data)) in [
+                (ev::SESSION_CREATED,json!({"session":"s_1","brain":"test"})),
+                (ev::TASK_UPDATED,json!({"task_id":1,"state":"active","title":"Keep replies short"})),
+                (ev::MEMORY_PROPOSED,note),
+                (ev::TASK_UPDATED,json!({"task_id":1,"state":state,"title":"Keep replies short"}))
+            ].into_iter().enumerate(){
+                brain.send_text(encode(kind, Some("s_1"), 0.0, i as u64+1, &data)).unwrap();
+            }
+            c.start(Duration::from_secs(1)).unwrap();
+            let mut seen = 0;
+            let mut ui = |e| if matches!(e, FrontendEvent::Proposal(_)) { seen+=1 };
+            let start = Instant::now();
+            let result = wait_for_task(&mut c, None, None, Duration::from_secs(1), ||start.elapsed(), &mut |_|{}, &mut Some(&mut ui));
+            assert_eq!(result.is_ok(),state=="done");
+            assert_eq!(seen,count);
+            assert!(!c.log.join("").contains("Keep replies"));
         }
     }
 

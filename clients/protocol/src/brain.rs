@@ -74,10 +74,40 @@ pub struct SessionCreate {
     pub owner_proof: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TraceEvent {
+    Playback,
+    Reply,
+    Shortcut,
+    Notice,
+    Answer,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TerraTrace {
+    pub event: TraceEvent,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InputSource {
+    Voice,
+    Typed,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct InputTextAppend {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<InputSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terra_voice: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_targets: Option<bool>,
     /// A History replay: the task starts with origin model, never remembered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<bool>,
@@ -367,6 +397,7 @@ pub struct DrawEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
     SessionCreate(SessionCreate),
+    TerraTrace(TerraTrace),
     InputTextAppend(InputTextAppend),
     InputAudioEnd,
     CommandResults(CommandResults),
@@ -405,6 +436,7 @@ impl ClientEvent {
         }
         Ok(match kind {
             ev::SESSION_CREATE => ClientEvent::SessionCreate(d(kind, data)?),
+            ev::TERRA_TRACE => ClientEvent::TerraTrace(d(kind, data)?),
             ev::INPUT_TEXT_APPEND => ClientEvent::InputTextAppend(d(kind, data)?),
             ev::INPUT_AUDIO_END => d::<Empty>(kind, data).map(|_| ClientEvent::InputAudioEnd)?,
             ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
@@ -432,6 +464,7 @@ impl ClientEvent {
     pub fn kind(&self) -> &'static str {
         match self {
             ClientEvent::SessionCreate(_) => ev::SESSION_CREATE,
+            ClientEvent::TerraTrace(_) => ev::TERRA_TRACE,
             ClientEvent::InputTextAppend(_) => ev::INPUT_TEXT_APPEND,
             ClientEvent::InputAudioEnd => ev::INPUT_AUDIO_END,
             ClientEvent::CommandResults(_) => ev::COMMAND_RESULTS,

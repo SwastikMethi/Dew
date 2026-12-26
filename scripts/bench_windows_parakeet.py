@@ -37,8 +37,9 @@ os.environ["FREEFALL_PARAKEET_RUNTIME"] = str(runtime)
 os.environ["PATH"] = os.pathsep.join([*(str(p) for p in (runtime / "nvidia").glob("*/bin")), os.environ["PATH"]])
 handles = [os.add_dll_directory(str(p)) for p in (runtime / "nvidia").glob("*/bin")]
 
-from freefall.audio.sources import read_wav
-from freefall.audio.utterance import heard_speech
+# Import after the selected portable runtime is on the DLL search path.
+from freefall.audio.sources import read_wav  # noqa: E402
+from freefall.audio.utterance import heard_speech  # noqa: E402
 
 
 def report(**fields):

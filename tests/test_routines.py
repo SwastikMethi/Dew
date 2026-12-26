@@ -157,7 +157,7 @@ def send_plan():
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_confirm_each_send_and_never_replan_denial(tmp_path, monkeypatch, approved):
+def test_confirm_each_send_and_never_replan_denial(tmp_path, monkeypatch, approved, base_confirmation_policy):
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             await client.register(send_plan())
@@ -174,7 +174,7 @@ def test_confirm_each_send_and_never_replan_denial(tmp_path, monkeypatch, approv
 
 
 @pytest.mark.parametrize("waiting", ["confirmation", "ack"])
-def test_escape_and_busy_during_replay(tmp_path, monkeypatch, waiting):
+def test_escape_and_busy_during_replay(tmp_path, monkeypatch, waiting, base_confirmation_policy):
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             if waiting == "confirmation":
@@ -313,7 +313,7 @@ def test_privacy_stop_does_not_dispatch_or_replan(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_blocked_or_sensitive_tasks_do_not_offer_save(tmp_path, monkeypatch):
+def test_blocked_or_sensitive_tasks_do_not_offer_save(tmp_path, monkeypatch, base_confirmation_policy):
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             planner = FakeProvider(script=['press #3\ndone "sent"', 'type #1 "Jev"\ndone "entered"'])

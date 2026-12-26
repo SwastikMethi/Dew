@@ -92,6 +92,9 @@ impl View {
             settings.SetAreDefaultContextMenusEnabled(false)?;
             settings.SetIsStatusBarEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
+            let forms = settings.cast::<ICoreWebView2Settings4>()?;
+            forms.SetIsPasswordAutosaveEnabled(false)?;
+            forms.SetIsGeneralAutofillEnabled(false)?;
             settings
                 .cast::<ICoreWebView2Settings3>()?
                 .SetAreBrowserAcceleratorKeysEnabled(false)?;
@@ -253,6 +256,7 @@ impl Bar {
         let speaking = self.playback.is_some();
         let scope = get(self.scope);
         let state = json!({
+            "account":self.account.display(),
             "status":get(self.status),"reply":get(self.reply),"draft":get(self.task),"revision":view.revision,
             "idle":idle,"busy":self.job.is_some(),"expanded":self.expanded,"consent":self.consent.is_some(),
             "mode":self.mode,"target":scope.split_once('·').map_or(scope.as_str(),|(_,s)|s.trim()),"targetApp":self.app,
@@ -284,9 +288,18 @@ impl Bar {
             let idle = self.idle();
             let Some(view) = &mut self.view else { return };
             let Some(action) = m[0].as_str() else { continue };
+            if matches!(action, "draft" | "send" | "mic" | "allow" | "account" | "notes")
+                && m.as_array().and_then(|v| v.last()).and_then(Value::as_u64) != Some(self.account.epoch)
+            { continue; }
             let hwnd = self.hwnd;
             match action {
                 "ready" => view.ready = true,
+                "notes" if self.expanded && self.consent.is_none() => self.account.notes(&m),
+                "account" if self.expanded && self.consent.is_none() => {
+                    let epoch = self.account.epoch;
+                    self.account.action(m[1].as_str().unwrap_or_default(), m[2].as_str().unwrap_or_default());
+                    if epoch != self.account.epoch { self.reset_chat(); }
+                }
                 "fit" => {
                     let (Some(w), Some(h)) = (number(&m[1], 80, 700), number(&m[2], 60, 8192)) else {
                         continue;
@@ -391,6 +404,7 @@ fn terra_bridge() {
     let hwnd = create().unwrap();
     unsafe {
         let mut bar = Bar::new(hwnd).unwrap();
+        bar.account = super::super::memory::fixture("bridge");
         assert_eq!(bar.mode, 3);
         bar.view = Some(View::open(hwnd).unwrap());
         bar.model = Some("turbo");
@@ -430,10 +444,59 @@ fn terra_bridge() {
             "document.getElementById('gear').click(); document.getElementById('theme').click(); if(document.getElementById('target').disabled && document.getElementById('mode').value==='3' && document.getElementById('model').value==='turbo' && document.documentElement.classList.contains('dark')===document.getElementById('theme').checked) document.getElementById('interrupt').click()",
         );
         wait(|b| !b.interruptible && b.view.as_ref().unwrap().size.1 > 310);
+        SetTimer(Some(hwnd), 1, 50, None);
+        // Drive each step only after the page has rendered the native reply.
+        js(r#"(()=>{
+            const el=id=>document.getElementById(id), submit=el('accountSubmit');
+            document.querySelector('#memory summary').click();
+            el('email').value='a@example.invalid';
+            chrome.webview.addEventListener('message',function step({data:{account:a}}){
+                if(!a||a.pending)return;
+                if(a.code && submit.textContent==='Verify code'){
+                    el('draft').value='guest draft';
+                    el('draft').dispatchEvent(new Event('input'));
+                    el('otp').value='123456';
+                    submit.click();
+                }else if(a.epoch===1 && !el('otp').value && !el('draft').value &&
+                         el('accountStatus').textContent.includes('a@example.invalid') &&
+                         document.querySelector('#noteList textarea')?.value==='Keep replies short.' &&
+                         el('shortNote').hidden && a.proposal && !el('noteApproval').hidden &&
+                         el('approvalText').textContent==='I have asthma' && el('approvalInfo').textContent.includes('Supabase')){
+                    el('approveNote').click();
+                }else if(a.justSaved && !el('memorySaved').hidden &&
+                         el('memorySaved').textContent.includes('Memory saved')){
+                    chrome.webview.removeEventListener('message',step);
+                    submit.click();
+                }
+            });
+            submit.click();
+        })()"#);
+        wait(|b| b.account.epoch==1 && b.account.display()["saving"]==false);
+        BAR.with(|s| {
+            let mut slot=s.borrow_mut();
+            let bar=slot.as_mut().unwrap();
+            let (tx,_rx)=std::sync::mpsc::channel();
+            bar.account.recall("I have asthma".into(),tx);
+            // Wait in the test while the synthetic lookup runs.
+            let start=Instant::now();
+            while bar.account.display()["saving"]==true {
+                bar.account.poll();
+                assert!(start.elapsed()<Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            assert!(bar.account.propose(freefall_client_core::protocol::MemoryProposed {
+                project_name:None,task_id:1,proposal_id:"a".repeat(32),kind:"fact".into(),topic_key:"health".into(),
+                body:"I have asthma".into(),sensitive:true
+            }));
+            bar.sync_page();
+        });
+        wait(|b| b.account.epoch == 2 && b.account.display()["email"].is_null() && get(b.task).is_empty());
+        js("chrome.webview.postMessage(['draft','stale',99,1]);document.getElementById('memory').open=false");
         js(
             "const source=document.getElementById('source'); source.value='Cloud'; source.dispatchEvent(new Event('change'))",
         );
         wait(|b| b.cloud);
+        assert!(BAR.with(|s| get(s.borrow().as_ref().unwrap().task).is_empty()));
         js("source.value='Local';source.dispatchEvent(new Event('change'));document.getElementById('gear').click()");
         wait(|b| !b.cloud && b.view.as_ref().unwrap().size.1 < 310);
         js("document.getElementById('size').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}))");
