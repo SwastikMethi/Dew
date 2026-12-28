@@ -393,6 +393,8 @@
         "provider": {"type": ["string", "null"]},
         "decider": {"type": ["string", "null"]},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
+        "service_origins": {"type":"object","additionalProperties":{"type":"string"}},
+        "provider_named": {"type": "boolean"},
         "memory_proposals": {"type": "boolean"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
@@ -495,6 +497,8 @@
       "type": "object", "additionalProperties": false,
       "required": ["proposal_id", "task_id", "kind", "topic_key", "body", "sensitive"],
       "properties": {
+        "previous": {"type":"string","minLength":1,"maxLength":300},
+        "addition": {"type":"boolean"},
         "proposal_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
         "task_id": {"type": "integer", "minimum": 1},
         "project_name": {"type":"string","minLength":1,"maxLength":120},
@@ -503,7 +507,8 @@
         "body": {"type": "string", "minLength": 1, "maxLength": 300},
         "sensitive": {"type": "boolean"}
       },
-      "examples": [{"proposal_id":"0123456789abcdef0123456789abcdef","task_id":1,"kind":"preference","topic_key":"reply_length","body":"Keep replies short","sensitive":false}]
+      "examples": [{"proposal_id":"0123456789abcdef0123456789abcdef","task_id":1,"kind":"preference","topic_key":"reply_length","body":"Keep replies short","sensitive":false},
+        {"proposal_id":"0123456789abcdef0123456789abcdef","task_id":2,"kind":"fact","topic_key":"vehicle","previous":"I had a bike","body":"I have a car","sensitive":false}]
     },
     "TaskUpdated": {
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",

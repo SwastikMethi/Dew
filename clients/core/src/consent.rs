@@ -52,9 +52,31 @@ impl Gate {
     }
 
     pub fn window(ask: Ask) -> Self {
-        let mut gate = Self::new(default_path(), false, ask);
+        let path = default_path().map(|p| p.with_file_name("windows-consent-v2.json"));
+        let mut gate = Self::new(path, false, ask);
         gate.instructions = "Choose Allow to continue or Stop to cancel";
         gate
+    }
+
+    pub(crate) fn check_window(
+        &mut self,
+        key: String,
+        question: &str,
+        output: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        let mut accepted = self.accepted().unwrap_or_default();
+        if !accepted.contains(&key) {
+            match (self.ask)(question).as_deref() {
+                Some("once") => {}
+                Some("always") => {
+                    accepted.insert(key);
+                    self.remember(accepted)?;
+                }
+                _ => return Err("Sharing was not approved. No screen was sent.".into()),
+            }
+        }
+        output_sharing(&self.sharing, output);
+        Ok(())
     }
 
     /// Print `line` (what is shared, how to stop) after the yes, not before
@@ -275,6 +297,20 @@ mod tests {
     }
 
     #[test]
+    fn window_choices_are_distinct_and_fail_closed() {
+        let path = dir("bar").join("v2.json");
+        let (mut g, _) = gate(&path, false, &[Some("once"), None, Some("always"), Some("yes")]);
+        let mut check = |key: &str| g.check_window(key.into(), "share?", &mut |_| {});
+        assert!(check("local").is_ok());
+        assert!(!path.exists());
+        assert!(check("local").is_err());
+        assert!(check("local").is_ok());
+        let (mut restarted, _) = gate(&path, false, &[Some("yes")]);
+        assert!(restarted.check_window("local".into(), "", &mut |_| {}).is_ok());
+        assert!(restarted.check_window("expanded".into(), "", &mut |_| {}).is_err());
+    }
+
+    #[test]
     fn enter_accepts_once_per_recipient_set_and_a_new_company_asks_again() {
         let d = dir("sets");
         let path = d.join(".freefall").join(FILE);
@@ -377,10 +413,7 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         assert!(asked.borrow()[0].contains("No screen is sent before you accept"));
         g.check(&names(&["OpenAI"]), &mut |l| out.push(l)).unwrap();
-        assert_eq!(
-            out,
-            ["consent: accepted for OpenAI", "Dew is sharing your full screen"]
-        );
+        assert_eq!(out, ["consent: accepted for OpenAI", "Dew is sharing your full screen"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

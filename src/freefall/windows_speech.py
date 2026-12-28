@@ -27,7 +27,12 @@ STT = {"av", "ctranslate2", "faster-whisper", "setuptools"}
 TTS = {"libra", "soundfile"}
 
 
-def packages(name, gpu=False):
+INPUT_GPU = ("turbo-cuda", "shunya-cuda")
+
+
+def packages(name):
+    if name in INPUT_GPU:
+        return {"cublas": CUBLAS}
     if name == "libra-cuda":
         wheels = packages("libra")
         wheels.pop("onnxruntime")
@@ -38,30 +43,33 @@ def packages(name, gpu=False):
         if (k not in CONVERSION or name == "shunya") and k not in (STT if name == "libra" else TTS)
     }
 
-    if gpu and name != "libra":
-        wheels["cublas"] = CUBLAS
     return wheels
 
 
-def cuda_capable(min_driver=12000):
-    # Use only the system NVIDIA driver. No CUDA toolkit or external Python.
+def cuda_issue(min_driver=12000):
+    unknown = "Dew could not verify GPU support. Check your NVIDIA driver."
     if os.name != "nt":
-        return False
+        return unknown
     try:
         driver = ctypes.WinDLL("nvcuda.dll", winmode=0x800)
         major, minor, version = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
         memory = ctypes.c_size_t()
-        return (
-            driver.cuInit(0) == 0
-            and driver.cuDriverGetVersion(ctypes.byref(version)) == 0
-            and version.value >= min_driver
-            and driver.cuDeviceComputeCapability(ctypes.byref(major), ctypes.byref(minor), 0) == 0
-            and (major.value, minor.value) >= (7, 5)
-            and driver.cuDeviceTotalMem_v2(ctypes.byref(memory), 0) == 0
-            and memory.value >= 4_000_000_000
-        )
+        result = driver.cuInit(0)
+        if result == 100:
+            return "No compatible NVIDIA GPU detected."
+        if result or driver.cuDriverGetVersion(ctypes.byref(version)):
+            return unknown
+        if version.value < min_driver:
+            return f"Update the NVIDIA driver to support CUDA {min_driver // 1000}.{min_driver % 1000 // 10}."
+        if driver.cuDeviceComputeCapability(ctypes.byref(major), ctypes.byref(minor), 0):
+            return unknown
+        if (major.value, minor.value) < (7, 5):
+            return "This model requires NVIDIA compute capability 7.5 or newer."
+        if driver.cuDeviceTotalMem_v2(ctypes.byref(memory), 0):
+            return unknown
+        return "" if memory.value >= 4_000_000_000 else "This model requires 4 GB of video memory."
     except (AttributeError, OSError):
-        return False
+        return unknown
 
 
 def disk_use(path):
@@ -91,38 +99,44 @@ def hardware():
 def inventory(folder):
     compatible, ram = hardware()
     free = shutil.disk_usage(folder).free
-    gpu = compatible and cuda_capable()
-    libra_gpu = gpu and cuda_capable(12080)
+    common = "Requires the Windows x64 Dew runtime." if not compatible else ""
+    gpu_issue = common or cuda_issue()
+    libra_issue = gpu_issue or cuda_issue(12080)
     rows = {}
-    for name, files in MODELS.items():
+    for name, files in {**MODELS, **dict.fromkeys(INPUT_GPU, {})}.items():
         path = folder / name
-        accelerated = libra_gpu if name == "libra-cuda" else gpu and name != "libra" and free >= 5500000000
-        runtime = sum(x[1] for x in packages(name, accelerated).values())
+        base = name.removesuffix("-cuda")
+        gpu = name != base
+        wheels = packages(name)
+        runtime = sum(x[1] for x in wheels.values())
         size = sum(x[1] for x in files.values())
-        needed = size + runtime * 4 + (1200000000 if name == "shunya" else 300000000)
-        cached = disk_use(folder / ".downloads" / name)
-        needed -= min(cached, size + runtime)
-        issue = ""
-        if not compatible:
-            issue = "Requires the Windows x64 Dew runtime."
-        elif name == "libra-cuda" and not libra_gpu:
-            issue = "Requires a compatible NVIDIA GPU with 4 GB VRAM and a CUDA 12.8 driver."
-        elif name == "libra-cuda" and not (folder / "libra/ready").is_file():
-            issue = "Download Libra first to enable CPU fallback."
-        elif ram < (7500000000 if name == "shunya" else 3700000000):
+        cache = folder / ".downloads" / name
+        cached = 0
+        for _, length, digest in (*files.values(), *wheels.values()):
+            part = cache / digest
+            if part.is_file() and not part.is_symlink() and part.stat().st_size <= length:
+                cached += part.stat().st_size
+        needed = size + runtime * 4 + (1200000000 if name == "shunya" else 300000000) - cached
+        issue = common or ((libra_issue if base == "libra" else gpu_issue) if gpu else "")
+        if not issue and ram < (7500000000 if base == "shunya" else 3700000000):
             issue = "Insufficient RAM for this model."
-        elif free < needed:
+        if not issue and free < needed:
             issue = f"Free up {(needed - free) / 1e9:.1f} GB to install."
-        used = disk_use(path)
+        legacy = name in INPUT_GPU and (folder / base / "voice-runtime/nvidia/cublas/bin").is_dir()
+        installed = (path / "ready").is_file()
         rows[name] = dict(
-            size=size,
-            runtime=runtime,
-            used=used,
-            cached=cached,
-            issue=issue,
-            gpu=accelerated,
-            installed=(path / "ready").is_file(),
+            size=size, runtime=runtime, used=disk_use(path), cached=cached, issue=issue,
+            gpu=gpu and not (libra_issue if base == "libra" else gpu_issue),
+            installed=installed or legacy, bundled=legacy and not installed,
+            remaining=0 if installed or legacy else size + runtime - cached,
+            needed=0 if installed or legacy else needed,
         )
+    for base in ("turbo", "shunya", "libra"):
+        if base not in rows or base + "-cuda" not in rows:
+            continue
+        extra = rows[base + "-cuda"]
+        if not extra["issue"] and rows[base]["needed"] + extra["needed"] > free:
+            extra["issue"] = "Free up disk space for both the model and GPU files."
     return dict(rows=rows, free=free)
 
 
@@ -198,6 +212,14 @@ def offline():
 
 def verify(path, name):
     offline()
+    addon = name in INPUT_GPU
+    if addon:
+        os.environ["DEW_STT_VERIFY_GPU"] = "1"
+        path = path.parent / name.removesuffix("-cuda")
+    if name in ("turbo", "shunya"):
+        os.environ["DEW_STT_CPU"] = "1"
+    elif addon:
+        os.environ.pop("DEW_STT_CPU", None)
     sys.path.insert(0, str(path / "voice-runtime"))
     import numpy as np
     import sounddevice  # noqa: F401
@@ -212,7 +234,9 @@ def verify(path, name):
         from .audio.windows_shunya import Shunya
         from faster_whisper.vad import get_vad_model
 
-        model = Shunya(path / "stt-trial", name)
+        model = Shunya(path / "stt-trial", name.removesuffix("-cuda"))
+        if addon and model.device != "cuda":
+            raise ValueError("GPU could not start")
         silence = np.zeros(16384, dtype=np.float32)
         get_vad_model()(silence)
         list(model.model.transcribe(silence, language="en", beam_size=1)[0])
@@ -247,12 +271,15 @@ def install(folder, name, info):
             last = time.monotonic()
 
     progress(name, "Downloading", 0, total)
-    for key, asset in packages(name, info["gpu"]).items():
+    wheels = packages(name)
+    if info.get("preserve_bundled"):
+        wheels["cublas"] = CUBLAS
+    for key, asset in wheels.items():
         archive = cache / asset[2]
         fetch(asset, archive, report)
         unpack(archive, runtime, key)
         done += asset[1]
-    for key, asset in MODELS[name].items():
+    for key, asset in MODELS.get(name, {}).items():
         archive = cache / asset[2]
         fetch(asset, archive, report)
         target = source / key
@@ -286,11 +313,11 @@ def manage(request):
     folder = root()
     folder.mkdir(parents=True, exist_ok=True)
     name, action = request.get("model"), request.get("action")
-    if action not in ("list", "delete", "pull", "repair") or (action != "list" and name not in MODELS):
+    if action not in ("list", "delete", "pull", "repair") or (action != "list" and name not in (*MODELS, *INPUT_GPU)):
         raise ValueError("Invalid speech request")
     # A cancelled helper can leave a partial runtime. Never load it.
     shutil.rmtree(folder / ".setup", ignore_errors=True)
-    for key in MODELS:
+    for key in (*MODELS, *INPUT_GPU):
         path = folder / key
         if path.exists() and not (path / "ready").exists():
             shutil.rmtree(path)
@@ -301,21 +328,39 @@ def manage(request):
             else:
                 backup.rename(path)
     if action == "delete":
-        for key in (("libra-cuda", "libra") if name == "libra" else (name,)):
+        for key in ((name + "-cuda", name) if not name.endswith("-cuda") else (name,)):
             shutil.rmtree(folder / ".downloads" / key, ignore_errors=True)
             path = folder / key
             if path.exists():
                 path.rename(folder / ".setup")
                 shutil.rmtree(folder / ".setup")
     if action in ("pull", "repair"):
-        info = inventory(folder)["rows"][name]
+        device = request.get("device", 1)
+        if type(device) is not int or device not in (0, 1, 2):
+            raise ValueError("Invalid processing device")
+        rows = inventory(folder)["rows"]
+        extra = name + "-cuda" if action == "pull" and device != 1 and not name.endswith("-cuda") else None
+        if extra and rows[extra]["issue"] and not rows[extra]["installed"]:
+            return {"error": rows[extra]["issue"]}
+        if name.endswith("-cuda") and not rows[name[:-5]]["installed"]:
+            return {"error": "Download the base model first."}
+        info = rows[name]
         path = folder / name
+        if action == "repair" and info["bundled"]:
+            base = folder / name[:-5]
+            if (base / "ready").read_bytes() == fingerprint(base).encode():
+                return {"speech": inventory(folder)}
+            info["installed"] = False
         if action == "repair" and info["installed"]:
             progress(name, "Checking local files")
             if (path / "ready").read_bytes() == fingerprint(path).encode():
                 return {"speech": inventory(folder)}
             if info["issue"]:
                 return {"error": info["issue"]}
+            # Older recognizers fingerprinted cuBLAS together with their CPU runtime.
+            if name in ("turbo","shunya") and rows[name + "-cuda"]["bundled"]:
+                info["preserve_bundled"] = True
+                info["runtime"] += CUBLAS[1]
             path.rename(folder / (".backup-" + name))
             info["installed"] = False
         if not info["installed"]:
@@ -331,6 +376,15 @@ def manage(request):
                     backup.rename(path)
                 raise
             shutil.rmtree(folder / (".backup-" + name), ignore_errors=True)
+        if extra and not rows[extra]["installed"]:
+            try:
+                result = manage({"action": "pull", "model": extra})
+                if "error" not in result:
+                    return result
+                error = result["error"]
+            except (ValueError, OSError, RuntimeError, ImportError):
+                error = "GPU setup failed. Check free GPU memory, the driver and the connection, then retry."
+            return {"speech": inventory(folder), "error": error + " CPU remains available."}
     return {"speech": inventory(folder)}
 
 

@@ -219,7 +219,8 @@ def test_stop_fences_every_session():
     assert reply.getvalue().splitlines() == ["STOPPED"] * 40
 
 
-def test_managed_cuda_warm_failure_retries_cpu(monkeypatch, tmp_path):
+@pytest.mark.parametrize("separate", [False, True])
+def test_managed_cuda_warm_failure_retries_cpu(monkeypatch, tmp_path, separate):
     import os
     import sys
     from types import SimpleNamespace
@@ -234,8 +235,12 @@ def test_managed_cuda_warm_failure_retries_cpu(monkeypatch, tmp_path):
         def transcribe(self, *args, **kwargs):
             raise RuntimeError("out of memory")
 
-    runtime = tmp_path / "voice-runtime"
-    (runtime / "nvidia/cublas/bin").mkdir(parents=True)
+    runtime = tmp_path / "turbo/voice-runtime"
+    gpu = tmp_path / "turbo-cuda/voice-runtime" if separate else runtime
+    (gpu / "nvidia/cublas/bin").mkdir(parents=True)
+    if separate:
+        (gpu.parent / "ready").touch()
+        runtime.mkdir(parents=True)
     (runtime / "faster_whisper").mkdir()
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setenv("PATH", os.environ["PATH"])
@@ -243,8 +248,12 @@ def test_managed_cuda_warm_failure_retries_cpu(monkeypatch, tmp_path):
     monkeypatch.setattr(os, "add_dll_directory", lambda _: None, raising=False)
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Model))
     monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_supported_compute_types=lambda _: {"int8_float16"}))
-    model = Shunya(tmp_path / "stt-trial", "turbo")
+    model = Shunya(runtime.parent / "stt-trial", "turbo")
     assert devices == [("cuda", "int8_float16"), ("cpu", "int8")]
+    monkeypatch.setenv("DEW_STT_CPU", "1")
+    devices.clear()
+    assert Shunya(runtime.parent / "stt-trial", "turbo").device == "cpu"
+    assert devices == [("cpu", "int8")]
     decoder = LiveDecoder(model)
     decoder.start(0)
     assert decoder.next_preview == float("inf")

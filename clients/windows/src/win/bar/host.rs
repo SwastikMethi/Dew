@@ -13,6 +13,7 @@ pub(super) const TOGGLE: u32 = WM_APP + 4;
 const TRAY: u32 = WM_APP + 5;
 const CLOSE: u32 = WM_APP + 6;
 const RESIZE: u32 = WM_APP + 7;
+pub(super) const PROVIDERS: u32 = WM_APP + 8;
 
 pub(super) struct Instance(HANDLE);
 impl Drop for Instance {
@@ -219,6 +220,7 @@ pub(super) struct Host {
     opened: bool,
     pending_mode: Option<usize>,
     reconnect: bool,
+    choose_provider: bool,
 }
 
 impl Host {
@@ -239,6 +241,7 @@ impl Host {
         bar.interruptible
             .store(settings["interrupt"] != false, Ordering::Release);
         bar.account.pause(settings["paused"] == true);
+        super::super::audio::set_input_devices(&settings);
         bar.planners.required = settings["planner"].is_array();
         if let Ok(mut voice) = bar.voice.try_lock() {
             voice.set_device(VoiceDevice::from_setting(&settings["libraDevice"]));
@@ -283,6 +286,7 @@ impl Host {
             hotkey: result.as_ref().ok().map(|_| key),
             error: result.err().unwrap_or_default(),
             opened: false,
+            choose_provider: false,
             pending_mode: None,
             reconnect: true,
         })
@@ -438,7 +442,11 @@ impl Host {
             "drive" if v.is_boolean() => return consent::set_drive_allowed(v == true),
             "mode" if shortcut < 4 => (),
             "voice" if shortcut == 2 || (shortcut < 2 && bar.recognizers[shortcut as usize]) => (),
-            "libraDevice" if shortcut < 3 => (),
+            "libraDevice" | "shunyaDevice" | "turboDevice" if shortcut < 3 => {
+                if bar.job.is_some() || bar.loading.is_some() || bar.playback.is_some() || bar.planners.busy() {
+                    return Err("Finish the current task or download before switching devices.".into());
+                }
+            }
             "complete" | "paused" | "sound" | "detailedLogs" if v.is_boolean() => (),
             "shortcut" if Some(shortcut) != self.hotkey => register(bar.hwnd, shortcut)?,
             _ => return Ok(()),
@@ -454,7 +462,15 @@ impl Host {
             return Err(e.to_string());
         }
         if key == "libraDevice" && let Ok(mut voice) = bar.voice.try_lock() {
+            voice.reset();
             voice.set_device(VoiceDevice::from_setting(v));
+        }
+        if matches!(key,"turboDevice"|"shunyaDevice") {
+            super::super::audio::set_input_devices(&self.settings);
+            if let Some(model) = bar.model && key.strip_suffix("Device") == Some(model) {
+                bar.keyboard();
+                bar.load_model(model);
+            }
         }
         if key == "shortcut" {
             if let Some(old) = self.hotkey.replace(shortcut) {
@@ -528,8 +544,9 @@ impl Host {
             || (view.last["libra"].clone(), view.last["libraFallback"].clone()),
             |voice| (json!(voice.status()), json!(voice.gpu_failed())),
         );
-        let state = json!({"logs":self.logs,"libra":libra,"libraFallback":fallback,"python":self.python,"installed":bar.recognizers.iter().enumerate().filter_map(|(i,on)|on.then_some(i)).collect::<Vec<_>>(),"startup":self.startup,"planners":planners,"prefs":self.settings,"account":bar.account.display(),"drive":consent::drive_allowed(),"error":self.error,"hotkey":self.hotkey});
+        let state = json!({"inputStatus":super::super::audio::input_status(),"chooseProvider":self.choose_provider,"logs":self.logs,"libra":libra,"libraFallback":fallback,"python":self.python,"installed":bar.recognizers.iter().enumerate().filter_map(|(i,on)|on.then_some(i)).collect::<Vec<_>>(),"startup":self.startup,"planners":planners,"prefs":self.settings,"account":bar.account.display(),"drive":consent::drive_allowed(),"error":self.error,"hotkey":self.hotkey});
         if state != view.last && unsafe { view.page.PostWebMessageAsJson(&HSTRING::from(state.to_string())) }.is_ok() {
+            self.choose_provider = false;
             view.last = state
         }
     }
@@ -556,7 +573,7 @@ impl Host {
                         Some("connect" | "disconnect" | "planner" | "local" | "cancel") => {
                             let busy = bar.job.is_some() || bar.loading.is_some() || bar.playback.is_some();
                             if !busy && !bar.planners.busy() && m[0] == "local" && m[1] == "speech"
-                                && matches!(m[2].as_str(), Some("delete" | "repair")) && bar.model.is_some() && m[3].as_str() == bar.model {
+                                && matches!(m[2].as_str(), Some("delete" | "repair" | "pull")) && bar.model.is_some() && m[3].as_str().map(|n|n.trim_end_matches("-cuda")) == bar.model {
                                 bar.keyboard();
                             }
                             if !busy && !bar.planners.busy() && m[0] == "local" && m[1] == "speech"
@@ -624,6 +641,7 @@ impl Host {
         }
         match msg.message {
             TOGGLE | WM_HOTKEY => self.toggle(),
+            PROVIDERS => { self.choose_provider = true; self.launch("--companion"); }
             APP => self.launch("--companion"),
             TRAY if msg.lParam.0 == WM_LBUTTONUP as isize => self.launch("--companion"),
             TRAY if msg.lParam.0 == WM_RBUTTONUP as isize => unsafe {
@@ -686,6 +704,15 @@ impl Host {
                     }
                     if std::mem::take(&mut bar.planners.speech_changed) {
                         bar.recognizers = ["turbo", "shunya"].map(super::super::audio::available);
+                        if let Some((model,device)) = bar.planners.speech_choice.take()
+                            && let Err(e) = self.change(bar,&json!(["set",format!("{model}Device"),device])) {
+                            self.error = e;
+                        }
+                        if self.opened && bar.model.is_none() && bar.job.is_none() && bar.loading.is_none()
+                            && let Some(index @ 0..=1) = self.settings["voice"].as_u64()
+                            && bar.recognizers[index as usize] {
+                            bar.load_model(["turbo","shunya"][index as usize]);
+                        }
                         if self.settings["voice"].as_u64().is_some_and(|i| i < 2 && !bar.recognizers[i as usize]) {
                             let mut next = self.settings.clone();
                             next["voice"] = json!(2);
@@ -788,7 +815,7 @@ fn companion_bridge() {
             js(&host, "if(screenId==='memory' && account.configured && document.querySelector('[data-do=otp]:enabled')){go('voice')}");
             wait(&mut host, &|h| h.app.as_ref().unwrap().last["planners"]["speech"]["rows"]["libra"]["installed"] == true);
             eprintln!("Live Supabase email auth and Memory sign-in control passed");
-            js(&host, "if(document.querySelector('[data-do=getLibraGpu]:enabled')){document.querySelector('[data-do=getLibraGpu]').click()}");
+            js(&host, "if(document.querySelector('[data-do=enableGpu][data-id=\"2\"]:enabled')){actions.enableGpu(2);document.querySelector('[data-do=confirmSpeech]').click()}");
             wait(&mut host, &|h| h.app.as_ref().unwrap().last["planners"]["pending"] == true);
             eprintln!("Libra GPU button invoked packaged installer");
             wait(&mut host, &|h| h.app.as_ref().unwrap().last["planners"]["pending"] == false);
@@ -842,6 +869,32 @@ fn companion_bridge() {
         fs::remove_dir(&folder).unwrap();
         fs::remove_dir(folder.parent().unwrap()).unwrap();
         let speech = std::env::var_os("DEW_TEST_PACKAGED_SPEECH").is_some();
+        if !downloads && !speech && !paired {
+            js(&host,r#"if(screenId==='settings' && !sheet.open){
+                const rows={}
+                for(const key of speechKeys){
+                    rows[key]={installed:false,remaining:100000000,used:0,issue:''}
+                    rows[key+'-cuda']={installed:false,remaining:553162896,issue:key==='libra'?'Update driver':''}
+                }
+                prefs.service.speech={rows}
+                mountPage('voice')
+                actions.getSpeech(0)
+                const choices=sheet.querySelector('select')
+                if(!choices||choices.options.length!==3||choices.value!=='0'||!choices.options[1].text.includes('100 MB'))return
+                dismiss()
+                actions.getSpeech(2)
+                if(sheet.querySelector('select')||!sheet.textContent.includes('Update driver'))return
+                dismiss()
+                rows.turbo.installed=rows['turbo-cuda'].installed=true
+                mountPage('models')
+                if(document.querySelector('[data-key=turboRepair]')?.options.length!==3)return
+                const device=document.querySelector('[data-key=turboDevice]')
+                device.value='1'
+                device.dispatchEvent(new Event('change',{bubbles:true}))
+                mountPage('settings')
+            }"#);
+            wait(&mut host,&|h| h.settings["turboDevice"]==1);
+        }
         if downloads {
             assert!(host.python.is_some());
             js(&host, "if(screenId==='settings'){go('voice')}");
@@ -849,10 +902,10 @@ fn companion_bridge() {
             for (index, name) in [(1, "shunya"), (2, "libra")] {
                 assert_eq!(host.app.as_ref().unwrap().last["planners"]["speech"]["rows"][name]["installed"], false);
                 for action in ["getSpeech", "repairSpeech"] {
-                    let code = if index == 2 && action == "repairSpeech" {
-                        "if(!prefs.service.pending && document.querySelector('select[data-key=libraRepair]')){const select=document.querySelector('select[data-key=libraRepair]');select.value='1';select.dispatchEvent(new Event('change',{bubbles:true}))}".into()
+                    let code = if action == "repairSpeech" {
+                        format!("if(!prefs.service.pending && document.querySelector('select[data-key={name}Repair]')){{const select=document.querySelector('select[data-key={name}Repair]');select.value='1';select.dispatchEvent(new Event('change',{{bubbles:true}}))}}")
                     } else {
-                        format!(r#"if(!prefs.service.pending && document.querySelector('[data-do={action}][data-id="{index}"]')){{document.querySelector('[data-do={action}][data-id="{index}"]').click()}}"#)
+                        format!(r#"if(!prefs.service.pending && document.querySelector('[data-do=getSpeech][data-id="{index}"]')){{actions.getSpeech({index});const choice=document.querySelector('[data-key=downloadDevice]');if(choice)choice.value='1';document.querySelector('[data-do=confirmSpeech]').click()}}"#)
                     };
                     js(&host, &code);
                     wait(&mut host, &|h| h.app.as_ref().unwrap().last["planners"]["pending"] == true);
@@ -911,7 +964,11 @@ fn companion_bridge() {
         });
         let saved: Value = serde_json::from_slice(&fs::read(&host.path).unwrap()).unwrap();
         let mut expected = json!({"mode":2,"voice":2,"complete":true,"detailedLogs":false,"sound":true});
-        if speech { expected["voice"] = json!(2); }
+        if !downloads && !speech && !paired { expected["turboDevice"] = json!(1); }
+        if downloads {
+            expected["shunyaDevice"] = json!(1);
+            expected["libraDevice"] = json!(1);
+        }
         assert_eq!(saved, expected);
         fs::remove_file(&host.path).unwrap();
         drop(host);

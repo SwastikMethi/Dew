@@ -216,7 +216,7 @@ def main() -> None:
     if recognizer is None:
         recognizer = Recognizer()
     if shared:
-        print("WARM", file=replies, flush=True)
+        print("WARM", recognizer.device, file=replies, flush=True)
     requests = sessions(sys.stdin, replies) if shared else ((line, None) for line in sys.stdin)
     for line, stopped in requests:
         continuous = False

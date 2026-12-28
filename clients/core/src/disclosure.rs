@@ -190,6 +190,77 @@ pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<St
         .collect()
 }
 
+pub(crate) fn window_disclosure(
+    created: &SessionCreated,
+    base_url: &dyn Fn(&str) -> Option<String>,
+    private: Option<&str>,
+    memory: bool,
+) -> Result<(String, String), String> {
+    let scope = private.map_or_else(
+        || "the primary screen, including other visible apps".into(),
+        |app| format!("windows of {app}"),
+    );
+    let mut text = format!("Allow Dew to use screenshots and app text from {scope}?\n");
+    let mut grants = Vec::new();
+    for (role, spec, data) in [
+        (
+            "Planning",
+            created.provider.as_deref(),
+            if memory {
+                "instructions, screen context and relevant memories"
+            } else {
+                "instructions and screen context"
+            },
+        ),
+        (
+            "Safety checks",
+            created.decider.as_deref(),
+            "proposed actions, task text and relevant screenshots",
+        ),
+        (
+            "Speech recognition",
+            if created.voice_local == Some(true) {
+                Some("local")
+            } else {
+                created.stt.as_deref()
+            },
+            "microphone audio",
+        ),
+    ] {
+        let spec = spec
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Dew could not verify every service. No screen was shared.")?;
+        let vendor = spec
+            .trim_start_matches("structured:")
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        let url = base_url(vendor).unwrap_or_default();
+        let mut name = recipient(spec, base_url).unwrap_or_else(|| "on this PC".into());
+        if !url.is_empty() && !is_loopback(host(&url)) && !name.contains(host(&url)) {
+            name.push_str(&format!(" at {}", host(&url)));
+        }
+        if vendor == "chatgpt" {
+            name = format!("ChatGPT ({name})");
+        }
+        if name == "on this PC" && role == "Planning" {
+            name = format!("{} on this PC", self_hosted(vendor).unwrap_or(vendor));
+        }
+        text.push_str(&format!("{role} · {name} · {data}\n"));
+        // Never persist credentials or query parameters from a configured endpoint.
+        let endpoint = created
+            .service_origins
+            .as_ref()
+            .and_then(|map| map.get(vendor))
+            .map(String::as_str)
+            .unwrap_or_else(|| url.split(['?', '#']).next().unwrap_or_default());
+        let endpoint = endpoint.rsplit_once('@').map_or(endpoint, |(_, safe)| safe);
+        grants.push((role, vendor.to_owned(), name, endpoint.to_owned(), data));
+    }
+    text.push_str("Allow once includes follow-ups until this session ends.");
+    Ok((serde_json::json!([private, grants]).to_string(), text))
+}
+
 /// One line for the start of a run: who receives what.
 pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> String {
     let to = recipients_with_jobs(created, base_url);
@@ -208,12 +279,36 @@ pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>)
 mod tests {
     use super::*;
 
+    #[test]
+    fn bar_roles_and_scope_change_the_grant() {
+        let mut session = created("chatgpt:model", "local", "off", true);
+        let (key, text) = window_disclosure(&session, &none, Some("Editor"), false).unwrap();
+        assert!(text.contains("ChatGPT") && !text.contains("OpenRouter"));
+        assert_ne!(key, window_disclosure(&session, &none, None, false).unwrap().0);
+        assert_ne!(key, window_disclosure(&session, &none, Some("Editor"), true).unwrap().0);
+        session.decider = Some("openrouter:anthropic/test".into());
+        let (mixed, text) = window_disclosure(&session, &none, Some("Editor"), false).unwrap();
+        assert_ne!(key, mixed);
+        assert!(text.contains("Safety checks · OpenRouter"));
+        session.provider = Some("openai-compatible:test".into());
+        let custom = |url: &str| window_disclosure(&session, &|_| Some(url.into()), None, false).unwrap();
+        assert_ne!(
+            custom("https://example.org:8080").0,
+            custom("https://example.org:8081").0
+        );
+        assert!(!custom("https://example.org/?secret=foo").0.contains("secret"));
+        session.provider = None;
+        assert!(window_disclosure(&session, &none, None, false).is_err());
+    }
+
     fn none(_: &str) -> Option<String> {
         None
     }
 
     fn created(provider: &str, decider: &str, stt: &str, voice_local: bool) -> SessionCreated {
         SessionCreated {
+            service_origins: None,
+            provider_named: Some(true),
             memory_proposals: None,
             session: "s".into(),
             brain: "freefall/0.2".into(),

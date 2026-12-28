@@ -236,7 +236,7 @@ fn paint_button(item: &DRAWITEMSTRUCT) {
             SEND if label == "Send" => Icon::Send,
             _ => {
                 let mut title: Vec<u16> = label.strip_prefix("Speech recognition: ").unwrap_or(&label).encode_utf16().collect();
-                if matches!(id,MODE|MODEL) {
+                if matches!(id,MODE|MODEL) && !label.starts_with("Always") {
                     title.extend("  \u{2304}".encode_utf16());
                 }
                 let font = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
@@ -416,7 +416,7 @@ fn needs_reply(port: u16, id: u64) -> Option<bool> {
 enum Update {
     NeedsReply,
     Event(FrontendEvent),
-    Consent(String, Sender<bool>),
+    Consent(String, Sender<Option<&'static str>>),
     Finished(Result<(), String>),
     Speaking(Arc<AtomicBool>),
     Silent,
@@ -504,7 +504,7 @@ struct Bar {
     black: HBRUSH,
     job: Option<(Arc<AtomicBool>, Receiver<Update>, std::thread::JoinHandle<()>)>,
     approval: Option<(String, Sender<runner::ApprovalInput>, bool)>,
-    consent: Option<Sender<bool>>,
+    consent: Option<Sender<Option<&'static str>>>,
     closing: bool,
 }
 
@@ -813,10 +813,10 @@ impl Bar {
                     }
                 }
                 STOP => self.cancel(),
-                SEND if self.consent.is_some() => {
+                SEND | MODEL if self.consent.is_some() => {
                     let accepted = self.restore_target(self.mode == 3);
                     if let Some(answer) = self.consent.take() {
-                        let _ = answer.send(accepted);
+                        let _ = answer.send(accepted.then_some(if id == MODEL { "always" } else { "once" }));
                     }
                     set(self.send, "Send");
                     let _ = EnableWindow(self.send, false);
@@ -891,7 +891,7 @@ impl Bar {
             }
             let w = 334 + (68.0 * progress).round() as i32;
             let reply = self.expanded && !get(self.reply).is_empty();
-            let extra = if get(self.reply).is_empty() { 48.0 } else { 148.0 };
+            let extra = if self.consent.is_some() { 304.0 } else if get(self.reply).is_empty() { 48.0 } else { 148.0 };
             let h = 62 + (extra * progress).round() as i32;
             let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
@@ -953,7 +953,8 @@ impl Bar {
             let idle = self.idle();
             set(self.models,match self.model {Some("turbo")=>"Speech recognition: Turbo",Some("shunya")=>"Speech recognition: Shunya",_=>"Speech recognition: Select"});
             set(self.stop,if allow {"Decline"} else {"Stop"});
-            let _ = EnableWindow(self.models,idle);
+            if allow { set(self.models,"Always allow for this provider"); }
+            let _ = EnableWindow(self.models,idle || allow);
             let _ = EnableWindow(self.stop,!self.job.as_ref().is_some_and(|j| j.0.load(Ordering::Acquire)));
             set(
                 self.expand,
@@ -963,17 +964,17 @@ impl Bar {
                     "Type a command"
                 },
             );
-            set(self.send, if allow { "Allow" } else { "Send" });
+            set(self.send, if allow { "Allow once" } else { "Send" });
             for (child, x, y, cw, ch, visible) in [
                 (self.mic, 9, 9, 44, 44, true),
                 (self.status, 63, 11, w - 202, 20, true),
                 (self.scope, 63, 32, w - 202, 18, true),
-                (self.models, w - 135, 14, 82, 34, true),
+                (self.models, if allow {8} else {w - 135}, if allow {66} else {14}, if allow {195} else {82}, 34, true),
                 (self.expand, w - 47, 13, 36, 36, !allow && self.job.is_none()),
-                (self.stop, if allow {219} else {w-47}, if allow {66} else {13}, if allow {85} else {36}, if allow {31} else {36}, allow || self.job.is_some()),
+                (self.stop, if allow {207} else {w-47}, if allow {66} else {13}, if allow {85} else {36}, if allow {31} else {36}, allow || self.job.is_some()),
                 (self.task, 21, 69, 317, 22, self.expanded && !allow),
-                (self.send, if allow {313} else {353},66,if allow {70} else {31},31,self.expanded),
-                (self.reply, 18, 113, 366, 83, reply),
+                (self.send, if allow {294} else {353},66,if allow {97} else {31},31,self.expanded),
+                (self.reply, 18, 113, 366, if allow {239} else {83}, reply),
             ] {
                 let _ = MoveWindow(child, px(x), px(y), px(cw), px(ch), false);
                 let face = if child == self.scope || child == self.models { small } else { normal };
@@ -1002,6 +1003,11 @@ impl Bar {
         }
     }
 
+    fn choose_provider(&mut self) {
+        self.notice(runner::CHOOSE_PROVIDER);
+        unsafe { let _ = PostMessageW(Some(self.hwnd),host::PROVIDERS,WPARAM(0),LPARAM(0)); }
+    }
+
     fn start(&mut self, mic: bool) {
         self.account.dismiss();
         if !self.idle() {
@@ -1018,7 +1024,7 @@ impl Bar {
         let planner = self.planners.selection();
         let vault=self.account.vault();
         if self.planners.required && planner.is_none() {
-            self.notice("Reconnect your planner in the Dew companion.");
+            self.choose_provider();
             return;
         }
         let mode = self.mode;
@@ -1145,6 +1151,7 @@ impl Bar {
                     } else if let FrontendEvent::CheckInterrupt(check) = e {
                         let _ = check.send(interruptible.load(Ordering::Acquire));
                     } else if let FrontendEvent::TaskFinished(id) = e {
+                        let _ = reply.send(Update::Event(FrontendEvent::TaskFinished(id)));
                         if port.and_then(|p| needs_reply(p, id)) == Some(true) {
                             let _ = reply.send(Update::NeedsReply);
                         }
@@ -1160,8 +1167,8 @@ impl Bar {
                     let start = std::time::Instant::now();
                     while !cancelled.load(Ordering::Acquire) && start.elapsed().as_secs() < 60 {
                         match receive.recv_timeout(std::time::Duration::from_millis(100)) {
-                            Ok(true) => return Some("yes".into()),
-                            Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                            Ok(choice) => return choice.map(String::from),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
                             _ => {}
                         }
                     }
@@ -1217,7 +1224,7 @@ impl Bar {
             set(self.status, "Stopped");
         }
         if let Some(answer) = self.consent.take() {
-            let _ = answer.send(false);
+            let _ = answer.send(None);
         }
         self.layout();
     }
@@ -1365,7 +1372,12 @@ impl Bar {
                     }
                 }
                 Update::NeedsReply => self.question = true,
-                Update::Event(FrontendEvent::TaskFinished(_)) => {}
+                Update::Event(FrontendEvent::TaskFinished(_)) => {
+                    if self.consent.is_none() && self.account.check_conflicts() {
+                        self.expanded = true;
+                        self.layout();
+                    }
+                }
                 Update::Event(FrontendEvent::Working) => {
                     self.question = false;
                     self.pause = None;
@@ -1417,7 +1429,7 @@ impl Bar {
                 }
                 Update::Consent(text, answer) => {
                     self.consent = Some(answer);
-                    set(self.send, "Allow");
+                    set(self.send, "Allow once");
                     self.notice(&format!("{}\r\n{text}", get(self.scope)));
                     set(self.status, "Share?");
                 }
@@ -1453,7 +1465,7 @@ impl Bar {
                         },
                     );
                     if !cancelled && let Err(reason) = result {
-                        self.notice(&reason);
+                        if reason == runner::CHOOSE_PROVIDER { self.choose_provider(); } else { self.notice(&reason); }
                     }
                     if self.closing {
                         unsafe {

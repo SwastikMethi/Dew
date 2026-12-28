@@ -26,7 +26,9 @@ class Shunya:
         runtime = trial.parent / "voice-runtime"
         if (runtime / "faster_whisper").is_dir():
             self.device = "cpu"
-            cuda = runtime / "nvidia/cublas/bin"
+            addon = trial.parent.parent / f"{model}-cuda"
+            separate = (addon / "ready").is_file() or os.environ.get("DEW_STT_VERIFY_GPU") == "1"
+            cuda = (addon / "voice-runtime" if separate else runtime) / "nvidia/cublas/bin"
             if cuda.is_dir() and os.environ.get("DEW_STT_CPU") != "1":
                 import ctranslate2
 

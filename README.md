@@ -6,7 +6,7 @@ Dew is a Windows companion with a floating bar. Type or speak a task and ask fol
 
 ## Windows beta
 
-Dew 0.3.13 is an unsigned x64 beta. Check the [Releases page](https://github.com/SwastikMethi/Dew/releases) for availability. Verify the MSI’s SHA-256 against its published checksum before opening it. Windows may show a SmartScreen warning or block the unsigned installer under Smart App Control or your organization’s policy.
+Dew 0.3.14 is an unsigned x64 beta. Check the [Releases page](https://github.com/SwastikMethi/Dew/releases) for availability. Verify the MSI’s SHA-256 against its published checksum before opening it. Windows may show a SmartScreen warning or block the unsigned installer under Smart App Control or your organization’s policy.
 
 After installing, open **Dew** from the Start menu or desktop. Use **Dew Bar** or **Ctrl+Space** to toggle the floating bar. Closing the dashboard leaves Dew running in the tray. Use **Exit Dew** from the tray to quit.
 

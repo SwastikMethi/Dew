@@ -301,7 +301,7 @@ impl Account {
     }
 
     pub(super) fn display(&self) -> Value {
-        json!({"paused":self.paused,"justSaved":self.notes.saved_at.is_some_and(|at| at.elapsed()<Duration::from_millis(2400)), "proposal":self.notes.approval.as_ref().map(|(id,n,_,_)|json!({"id":id,"body":n["body"],"project_name":n["project_name"]})),
+        json!({"paused":self.paused,"justSaved":self.notes.saved_at.is_some_and(|at| at.elapsed()<Duration::from_millis(2400)), "proposal":self.notes.approval.as_ref().map(|(id,n,_,_)|json!({"id":id,"body":n["body"],"project_name":n["project_name"],"old":n["old"],"saved":n["saved"].is_string()})),
         "notes":self.notes.rows,"sync":self.notes.status,"saving":self.notes.pending.is_some(),"configured":self.project.is_some(),"email":self.session.as_ref().map(|s|&s.email),
             "code":!self.challenge.is_empty() && !self.pending.as_ref().is_some_and(|(path,_)| *path==OTP),"pending":self.pending.is_some(),"clearFailed":self.clear_failed,
             "retry":self.retry,"message":self.message,"epoch":self.epoch})
@@ -505,7 +505,10 @@ pub(super) fn packaged_account() -> Account {
     let project = Project::new(url, key).unwrap();
     let settings = http(&project, "GET", "/auth/v1/settings", Value::Null, None).unwrap();
     assert_eq!(settings["external"]["email"], true);
-    Account { project: Some(project), ..Default::default() }
+    Account {
+        project: Some(project),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -703,6 +706,64 @@ fn valid_row(row: &Value, owner: &str) -> bool {
         }
 }
 
+fn revision_filter(r: &Value) -> String {
+    format!("?id=eq.{}&revision=eq.{}", r["id"].as_str().unwrap(), r["revision"])
+}
+
+// A shared topic or noun alone is never enough for an automatic overwrite.
+fn fact_key(text: &str) -> String {
+    let lower = text.trim().trim_end_matches(['.', '!', ',']).to_lowercase();
+    let s = lower
+        .strip_prefix("now ")
+        .or_else(|| lower.strip_prefix("earlier "))
+        .or_else(|| lower.strip_prefix("previously "))
+        .unwrap_or(&lower);
+    let s = s.strip_prefix("i ").unwrap_or(s);
+    let s = s.strip_prefix("now ").or_else(|| s.strip_prefix("also ")).unwrap_or(s);
+    let s = s.strip_prefix("used to ").unwrap_or(s);
+    let (verb, rest) = s.split_once(' ').unwrap_or((s, ""));
+    let verb = match verb {
+        "had" | "own" | "owned" | "have" => "have",
+        "lived" => "live",
+        "preferred" => "prefer",
+        "used" => "use",
+        "worked" => "work",
+        "liked" => "like",
+        "was" => "am",
+        _ => verb,
+    };
+    let rest = rest
+        .strip_prefix("a ")
+        .or_else(|| rest.strip_prefix("an "))
+        .unwrap_or(rest);
+    format!("{verb} {rest}")
+}
+
+fn subject(text: &str) -> String {
+    let key = fact_key(text);
+    let key = key
+        .strip_prefix("bought ")
+        .map(|item| format!("have {item}"))
+        .unwrap_or(key);
+    match key.as_str() {
+        "have car" | "have bike" | "have bicycle" | "have motorcycle" | "have scooter" | "have truck" => {
+            "vehicle".into()
+        }
+        _ if key.starts_with("live in ") => "residence".into(),
+        _ if key.starts_with("work at ") => "employer".into(),
+        _ => String::new(),
+    }
+}
+
+fn review_rows(note: &mut Value, rows: &[&Value], current: Option<&Value>) {
+    note["old"] = json!(rows.iter().map(|r| &r["body"]).collect::<Vec<_>>());
+    note["targets"] = json!(rows.iter().map(|r| revision_filter(r)).collect::<Vec<_>>());
+    if let Some(row) = current {
+        note["body"] = row["body"].clone();
+        note["saved"] = json!(revision_filter(row));
+    }
+}
+
 fn rank(rows: &[Value], request: &str) -> Vec<String> {
     let request = request.to_lowercase();
     let mut notes = Vec::new();
@@ -829,7 +890,7 @@ impl Account {
             return;
         }
         let action = m[1].as_str().unwrap_or_default();
-        if self.paused && matches!(action, "approve" | "add" | "short" | "edit") {
+        if self.paused && matches!(action, "approve" | "both" | "old" | "add" | "short" | "edit") {
             self.notes.status = "Resume memory before saving.";
             return;
         }
@@ -837,9 +898,36 @@ impl Account {
             self.dismiss()
         }
         match action {
-            "approve" if self.notes.approval.as_ref().is_some_and(|a| m[2] == a.0) => {
-                let (_, note, filter, start) = self.notes.approval.take().unwrap();
-                if start.elapsed() < Duration::from_secs(60) {
+            "approve" | "both" | "old" if self.notes.approval.as_ref().is_some_and(|a| m[2] == a.0) => {
+                let (_, mut note, filter, start) = self.notes.approval.take().unwrap();
+                if start.elapsed() >= Duration::from_secs(60) {
+                    return;
+                }
+                if let Some(old) = note["old"].as_array() {
+                    let Some(index) = m[3].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                        return;
+                    };
+                    if index >= old.len() {
+                        return;
+                    }
+                    let target = note["targets"][index].as_str().unwrap().to_owned();
+                    if let Some(current) = note["saved"].as_str() {
+                        if action == "approve" {
+                            self.sync("DELETE", target, json!(current));
+                        } else if action == "old" {
+                            self.sync("DELETE", current.into(), json!(target));
+                        }
+                        return;
+                    }
+                    note.as_object_mut()
+                        .unwrap()
+                        .retain(|key, _| matches!(key.as_str(), "kind" | "topic_key" | "body"));
+                    match action {
+                        "both" => self.save_note(note, String::new()),
+                        "approve" => self.save_note(note, target),
+                        _ => {}
+                    }
+                } else if action == "approve" {
                     self.save_note(note, filter)
                 }
             }
@@ -903,6 +991,23 @@ impl Account {
             let run = || {
                 let mut status = "";
                 if method != "GET" {
+                    let body = if method == "DELETE"
+                        && let Some(keep) = body.as_str()
+                    {
+                        let kept = (p.rest)(&p, "GET", &format!("{TABLE}{keep}"), Value::Null, &access)?;
+                        if !kept
+                            .as_array()
+                            .is_some_and(|a| a.len() == 1 && valid_row(&a[0], &owner))
+                        {
+                            return Ok((
+                                Vec::new(),
+                                "Note changed elsewhere. Refresh before resolving this conflict.",
+                            ));
+                        }
+                        Value::Null
+                    } else {
+                        body
+                    };
                     status = match (p.rest)(&p, method, &format!("{TABLE}{filter}"), body, &access) {
                         Ok(v) if v.as_array().is_some_and(|a| a.len() == 1 && valid_row(&a[0], &owner)) => {
                             if method == "DELETE" { "Deleted." } else { "Saved." }
@@ -1093,12 +1198,102 @@ mod note_tests {
     fn candidate(body: &str) -> MemoryProposed {
         MemoryProposed {
             project_name: None,
+            previous: None,
+            addition: false,
             proposal_id: "a".repeat(32),
             task_id: 1,
             kind: "preference".into(),
             topic_key: "reply_length".into(),
             body: body.into(),
             sensitive: false,
+        }
+    }
+
+    #[test]
+    fn corrections_match_manual_notes_and_guard_existing_conflicts() {
+        let bike = json!({"id":ID,"owner_id":"alice","kind":"preference","topic_key":"manual_1","body":"I own a bike.","revision":2});
+        let car = json!({"id":"12345678-1234-1234-1234-123456789abd","owner_id":"alice","kind":"fact","topic_key":"car","body":"I have a car","revision":1});
+        let mut a = device();
+        a.project.as_mut().unwrap().rest = |_, method, path, body, _| {
+            let saved = json!([{"id":ID,"owner_id":"alice","kind":"preference","topic_key":"manual_1","body":"I have a car","revision":3}]);
+            if path.contains("&kind=eq.project_summary") {
+                return Ok(json!([]));
+            }
+            if method == "GET" {
+                return Ok(saved);
+            }
+            assert_eq!(method, "PATCH");
+            assert_eq!(path, format!("{TABLE}?id=eq.{ID}&revision=eq.2"));
+            assert_eq!(body, json!({"body":"I have a car"}));
+            Ok(saved)
+        };
+        let mut p = candidate("I have a car");
+        p.kind = "fact".into();
+        p.topic_key = "vehicle".into();
+        p.previous = Some("I had a bike".into());
+        let text = "Earlier I had a bike, now I have a car.";
+        a.notes.turn = Some((text.into(), vec![bike.clone()]));
+        assert!(!a.propose(p.clone()));
+        assert!(a.notes.pending.is_some());
+        finish(&mut a);
+        assert_eq!(a.notes.status, "Saved.");
+        assert_eq!(a.notes.rows.len(), 1);
+        assert_eq!(a.notes.rows[0]["id"], ID);
+        assert_eq!(a.notes.rows[0]["revision"], 3);
+        assert!(recall(&mut a)[0].contains("I have a car"));
+        a.notes.turn = Some((text.into(), a.notes.rows.clone()));
+        assert!(!a.propose(p.clone()));
+        assert!(a.notes.pending.is_none());
+        a.notes.turn = Some((text.into(), vec![bike.clone(), car.clone()]));
+        assert!(a.propose(p.clone()));
+        assert_eq!(a.display()["proposal"]["saved"], true);
+        a.notes(&json!(["notes", "both", p.proposal_id, 0, 0]));
+        assert!(a.notes.pending.is_none());
+        a.notes.turn = Some(("What vehicle do I have?".into(), vec![bike.clone(), car]));
+        assert!(a.check_conflicts());
+        a.dismiss();
+        p.previous = None;
+        a.notes.turn = Some(("I have a car".into(), vec![bike]));
+        assert!(a.propose(p));
+        assert!(a.notes.pending.is_none());
+    }
+
+    #[test]
+    fn additions_never_replace_and_a_purchase_does_not_imply_a_sale() {
+        let mut a = device();
+        let bike =
+            json!({"id":ID,"owner_id":"alice","kind":"fact","topic_key":"vehicle","body":"I own a bike","revision":1});
+        for message in [
+            "I bought a car",
+            "I also have a car",
+            "If I have a car",
+            "My friend said I have a car",
+        ] {
+            let mut proposal = candidate(if message.contains("bought") || message.contains("also") {
+                message
+            } else {
+                "I have a car"
+            });
+            proposal.kind = "fact".into();
+            proposal.topic_key = if message.contains("also") { "vehicle" } else { "car" }.into();
+            proposal.addition = message.contains("also");
+            a.notes.turn = Some((message.into(), vec![bike.clone()]));
+            a.project.as_mut().unwrap().rest = |_, method, _, body, _| {
+                if method == "POST" {
+                    assert_ne!(body["topic_key"], "vehicle");
+                    assert_eq!(body["body"], "I also have a car");
+                    return Ok(json!([{"id":ID,"owner_id":"alice","kind":"fact","body":body["body"],"revision":1}]));
+                }
+                assert_eq!(method, "GET");
+                Ok(json!([]))
+            };
+            assert_eq!(a.propose(proposal), message.contains("bought"));
+            assert_eq!(a.notes.pending.is_some(), message.contains("also"));
+            finish(&mut a);
+            if message.contains("also") {
+                assert_eq!(a.notes.status, "Saved.");
+            }
+            a.dismiss();
         }
     }
 
@@ -1359,7 +1554,11 @@ impl Account {
         }
         let normalized = |s: &str| s.trim().trim_end_matches('.').to_lowercase();
         let body = normalized(&p.body);
-        if rows.iter().any(|r| normalized(r["body"].as_str().unwrap()) == body) {
+        if p.kind == "project_summary"
+            && (p.addition
+                || p.previous.is_some()
+                || rows.iter().any(|r| normalized(r["body"].as_str().unwrap()) == body))
+        {
             return false;
         }
         let review = p.sensitive
@@ -1427,14 +1626,175 @@ impl Account {
         if p.project_name.is_some() || project.is_some() {
             return false;
         }
-        let existing = rows
+        let lower = request.to_lowercase();
+        if lower.contains(['?', '"', '\u{201c}', '\u{201d}'])
+            || lower.split_whitespace().any(|w| {
+                matches!(
+                    w,
+                    "if" | "might" | "would" | "could" | "hypothetically" | "imagine" | "said"
+                )
+            })
+        {
+            return false;
+        }
+        let old = p.previous.as_deref();
+        if let Some((past, current)) = lower.split_once(" now ")
+            && (past.contains("i had ") || past.contains("i used to "))
+            && !current.contains(body.strip_prefix("now ").unwrap_or(&body))
+        {
+            return false;
+        }
+        if let Some(old) = old
+            && (p.addition
+                || !valid_body(old, false)
+                || secret(old)
+                || old.chars().any(char::is_control)
+                || !request.contains(old)
+                || old.contains(&p.body)
+                || p.body.contains(old))
+        {
+            return false;
+        }
+        let current_key = fact_key(&p.body);
+        let same = rows
             .iter()
-            .find(|r| r["kind"] == p.kind && r["topic_key"] == p.topic_key);
-        let filter = existing
-            .map(|r| format!("?id=eq.{}&revision=eq.{}", r["id"].as_str().unwrap(), r["revision"]))
-            .unwrap_or_default();
-        let note = json!({"kind":p.kind,"topic_key":p.topic_key,"body":p.body});
-        self.learn_note(p.proposal_id, note, filter, review)
+            .find(|r| fact_key(r["body"].as_str().unwrap()) == current_key);
+        let adding = lower
+            .split_whitespace()
+            .any(|w| matches!(w, "also" | "additionally" | "another" | "too" | "both"));
+        let previous = old.map(fact_key);
+        let group = subject(&p.body);
+        let mut candidates = vec![];
+        let mut exact = false;
+        for row in &rows {
+            let text = row["body"].as_str().unwrap();
+            let key = fact_key(text);
+            if key == current_key {
+                continue;
+            }
+            let matched = previous.as_ref() == Some(&key);
+            let related = previous.as_ref().is_some_and(|k| {
+                k.split_whitespace()
+                    .skip(1)
+                    .any(|w| w.len() > 2 && key.split_whitespace().any(|v| v == w))
+            });
+            if matched
+                || related
+                || (row["kind"] == p.kind && row["topic_key"] == p.topic_key)
+                || (!group.is_empty() && subject(text) == group)
+            {
+                candidates.push(row);
+                exact |= matched;
+            }
+        }
+        if same.is_some() && (adding || candidates.is_empty()) {
+            return false;
+        }
+        let mut note = json!({"kind":p.kind,"topic_key":p.topic_key,"body":p.body});
+        if rows
+            .iter()
+            .any(|r| r["kind"] == p.kind && r["topic_key"] == p.topic_key)
+        {
+            note["topic_key"] = json!(format!(
+                "{}_{}",
+                &p.topic_key[..p.topic_key.len().min(30)],
+                p.proposal_id
+            ));
+        }
+        if !adding && !candidates.is_empty() {
+            let text = candidates[0]["body"].as_str().unwrap().to_lowercase();
+            let clear = old.is_some_and(|before| {
+                let before = before.to_lowercase();
+                let before = before
+                    .strip_prefix("earlier ")
+                    .or_else(|| before.strip_prefix("previously "))
+                    .unwrap_or(&before);
+                let after = body.strip_prefix("now ").unwrap_or(&body);
+                let expected = format!("{before} now {after}");
+                let statement = normalized(&request);
+                let statement = statement
+                    .strip_prefix("earlier ")
+                    .or_else(|| statement.strip_prefix("previously "))
+                    .unwrap_or(&statement);
+                statement.replace(", now ", " now ") == expected
+                    && before.starts_with("i ")
+                    && after.starts_with("i ")
+                    && !after
+                        .split_whitespace()
+                        .any(|w| matches!(w, "and" | "but" | "or" | "not" | "never" | "no" | "might" | "maybe"))
+                    && text.starts_with("i ")
+                    && !text.contains([',', ';', '\n'])
+                    && !text
+                        .split_whitespace()
+                        .any(|w| matches!(w, "and" | "or" | "but" | "not" | "no" | "never"))
+                    && previous.as_ref().and_then(|s| s.split_whitespace().next())
+                        == current_key.split_whitespace().next()
+                    && ((!group.is_empty() && subject(&text) == group)
+                        || (p.topic_key == candidates[0]["topic_key"] && group.is_empty() && subject(&text).is_empty()))
+            });
+            if !review && exact && clear && candidates.len() == 1 && same.is_none() && !secret(&text) {
+                self.save_note(note, revision_filter(candidates[0]));
+                return false;
+            }
+            review_rows(&mut note, &candidates, same);
+            return self.learn_note(p.proposal_id, note, String::new(), true);
+        }
+        self.learn_note(
+            p.proposal_id,
+            note,
+            String::new(),
+            review || old.is_some() || (p.addition && !adding),
+        )
+    }
+
+    pub(super) fn check_conflicts(&mut self) -> bool {
+        let Some((request, rows)) = self.notes.turn.take() else {
+            return false;
+        };
+        if !self.learning() || self.notes.approval.is_some() || self.notes.pending.is_some() {
+            return false;
+        }
+        let request = request.to_lowercase();
+        for (i, row) in rows.iter().enumerate() {
+            let body = row["body"].as_str().unwrap();
+            if row["kind"] == "project_summary" || body.to_lowercase().contains(" also ") {
+                continue;
+            }
+            let group = subject(body);
+            let topic = row["topic_key"].as_str().unwrap_or_default();
+            let shared_topic = !topic.is_empty() && !topic.starts_with("manual_");
+            if group.is_empty() && !shared_topic {
+                continue;
+            }
+            let key = fact_key(body);
+            let term = key.split_whitespace().last().unwrap_or_default();
+            if !request.split(|c: char| !c.is_alphanumeric()).any(|w| {
+                !w.is_empty()
+                    && (w == group
+                        || w == term
+                        || (shared_topic && topic.split('_').any(|part| part.len() > 2 && w == part)))
+            }) {
+                continue;
+            }
+            if let Some(other) = rows.iter().enumerate().find_map(|(j, r)| {
+                let text = r["body"].as_str()?;
+                let same_topic = shared_topic && r["topic_key"] == topic;
+                (i != j
+                    && r["kind"] != "project_summary"
+                    && !text.to_lowercase().contains(" also ")
+                    && (same_topic || (!group.is_empty() && group == subject(text)))
+                    && fact_key(text) != key)
+                    .then_some(r)
+            }) {
+                let Ok(id) = windows::core::GUID::new() else {
+                    return false;
+                };
+                let mut note = json!({"body":body});
+                review_rows(&mut note, &[other], Some(row));
+                return self.learn_note(format!("{id:?}"), note, String::new(), true);
+            }
+        }
+        false
     }
 
     fn learn_note(&mut self, id: String, note: Value, filter: String, review: bool) -> bool {

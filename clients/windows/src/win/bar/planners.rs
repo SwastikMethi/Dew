@@ -17,6 +17,7 @@ pub(super) struct Planners {
     inventory: Value,
     speech: Value,
     pub(super) speech_changed: bool,
+    pub(super) speech_choice: Option<(String,Value)>,
     speech_pending: bool,
     pub(super) libra_pending: bool,
     saved: Vec<Value>,
@@ -115,7 +116,17 @@ impl Planners {
         }
         let request = match m[0].as_str() {
             Some("local") if vendor == "speech" => {
-                json!({"vendor":vendor,"action":m[2],"model":m[3]})
+                let mut request = json!({"vendor":vendor,"action":m[2],"model":m[3]});
+                if m[2] != "list" && (!matches!(m[2].as_str(),Some("pull"|"repair"|"delete"))
+                    || !matches!(m[3].as_str(),Some("turbo"|"shunya"|"libra"|"turbo-cuda"|"shunya-cuda"|"libra-cuda"))) {
+                    return;
+                }
+                if m[2] == "pull" {
+                    if !matches!(m[3].as_str(),Some("turbo"|"shunya"|"libra")) ||
+                        !matches!(m[4].as_u64(),Some(0..=2)) || m[5].as_u64().is_none() { return; }
+                    request["device"] = m[4].clone();
+                }
+                request
             }
             Some("local") if vendor == "ollama" => {
                 if m[2] == "delete"
@@ -286,7 +297,10 @@ impl Planners {
             if reply["speech"].is_object() {
                 self.speech = reply["speech"].clone();
                 self.speech_changed = true;
-                self.event = json!({"speech":request["model"],"action":request["action"]});
+                if request["action"] == "pull" {
+                    self.speech_choice = Some((request["model"].as_str().unwrap().into(),request["device"].clone()));
+                }
+                self.event = json!({"speech":request["model"],"action":request["action"],"error":reply["error"]});
             } else {
                 self.event = reply;
             }

@@ -139,6 +139,7 @@ function planners(s){
 }
 interrupt.onchange=()=>post('interrupt',interrupt.checked);
 $('reset').onclick=resetSize;
+$('always').onclick=e=>{if(state.consent&&!state.approval)post('always',e.isTrusted)};
 $('allow').onclick=e=>state.approval?decide(e,'approve'):post('allow');
 theme.onchange=()=>{
  document.documentElement.classList.toggle('dark',theme.checked);
@@ -149,9 +150,11 @@ theme.onchange=()=>{
 theme.onclick=()=>{theme.checked=!theme.checked;theme.onchange()};
 $('exit').onclick=()=>post('exit');
 function decideNote(action){
- if(state.account?.proposal)post('notes',action,state.account.proposal.id);
+ if(state.account?.proposal)post('notes',action,state.account.proposal.id,$('oldNote').selectedIndex);
 }
 $('skipNote').onclick=()=>decideNote('skip');
+$('keepBoth').onclick=()=>decideNote('both');
+$('keepOld').onclick=()=>decideNote('old');
 $('approveNote').onclick=()=>decideNote('approve');
 let optionsRequested=false;
 gear.onclick=()=>{
@@ -195,8 +198,19 @@ bridge.addEventListener('message',({data:s})=>{
  $('memorySaved').hidden=!s.account.justSaved;
  const proposal=s.expanded&&!s.consent&&!s.approval&&s.account.proposal;
  $('noteApproval').hidden=!proposal;
- $('approvalText').textContent=proposal?(proposal.project_name?'Project · '+proposal.project_name+'\n':'')+proposal.body:'';
- $('approvalInfo').textContent=proposal?'Save to Supabase for '+s.account.email+'? Dew may share this note with the selected model in future chats.':'';
+ const choices=$('oldNote');
+ if(proposal?.id!==choices.dataset.id){
+  choices.replaceChildren(...(proposal?.old||[]).map(t=>new Option(t,t)));
+  choices.dataset.id=proposal?.id||'';
+ }
+ choices.hidden=!(proposal?.old?.length>1);
+ $('keepOld').hidden=!proposal?.saved;
+ $('keepBoth').hidden=!proposal?.old;
+ $('approveNote').textContent=proposal?.saved?'Keep second only':proposal?.old?'Replace':'Save';
+ const showNotes=()=>{ $('approvalText').textContent=proposal?(proposal.old?'First · '+choices.value+'\nSecond · ':proposal.project_name?'Project · '+proposal.project_name+'\n':'')+proposal.body:''; };
+ choices.onchange=showNotes;
+ showNotes();
+ $('approvalInfo').textContent=proposal?.saved?'Both are saved. Keeping one deletes the other.':proposal?'Save to Supabase for '+s.account.email+'? Dew may share this note with the selected model in future chats.':'';
  $('approveNote').disabled=s.account.saving;
  if(JSON.stringify(s.planners)!==JSON.stringify(state.planners)||s.busy!==state.busy||!state.account)planners(s);
  if(state.listening!==undefined && state.listening!==s.listening)sound(s.listening);
@@ -235,6 +249,8 @@ bridge.addEventListener('message',({data:s})=>{
  $('field').hidden=!!s.approval||s.consent||(s.busy&&!s.toggle);
  $('review').hidden=!s.consent&&!s.approval;
  $('decline').textContent=s.approval?'Deny':'Decline';
+ $('always').hidden=!s.consent||!!s.approval;
+ if(s.consent&&!previous.consent)$('decline').focus({preventScroll:true});
  $('allow').textContent=s.approval?'Approve once':'Allow once';
  if(s.approval){
   mic.disabled=false;
