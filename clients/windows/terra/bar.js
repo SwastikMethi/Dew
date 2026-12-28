@@ -85,8 +85,8 @@ const model=$('model'),interrupt=$('interrupt'),theme=$('theme');
 model.onfocus=()=>model.options[1].text='Whisper Large V3 Turbo';
 model.onblur=()=>model.options[1].text='Whisper Turbo';
 model.onchange=()=>post('model',model.value);
-let candidate=null
-const catalog=data=>data.connections||data.verified||{}
+let candidate=null;
+const catalog=data=>data.connections||data.verified||{};
 function selectPlanner(vendor,model){
  const data=state.planners
  if((data.verified[vendor]||[]).includes(model)){
@@ -101,20 +101,20 @@ function selectPlanner(vendor,model){
 $('provider').onchange=e=>{
  const vendor=e.target.value,data=state.planners
  selectPlanner(vendor,data.verified[vendor]?.[0]||catalog(data)[vendor][0])
-}
-$('reasoning').onchange=e=>selectPlanner($('provider').value,e.target.value)
+};
+$('reasoning').onchange=e=>selectPlanner($('provider').value,e.target.value);
 $('confirmModel').onclick=()=>{
  if(!candidate)return
  const {vendor,model,revision}=candidate
  post('test-model',vendor,catalog(state.planners)[vendor].indexOf(model),model,revision)
  $('confirmModel').disabled=true
-}
+};
 $('cancelModel').onclick=()=>{
  if(state.planners.testing)post('cancel-test',state.planners.revision)
  candidate=null
  planners(state)
  position()
-}
+};
 function planners(s){
  const data=s.planners||{},list=catalog(data),vendors=Object.keys(list).filter(v=>list[v].length),active=data.active||[]
  if(candidate&&(candidate.revision!==data.revision||candidate.epoch!==s.account.epoch||s.busy||data.pending))candidate=null
@@ -215,7 +215,7 @@ bridge.addEventListener('message',({data:s})=>{
  updateMascot();
  if(previous.expanded!==expanded)expand.innerHTML=icon(expanded?'chevron-down':'keyboard');
  gear.disabled=!s.toggle||s.consent;
- if(optionsRequested&&expanded){optionsRequested=false;picker.hidden=false;if(a.email)post('notes','list')}
+ if(optionsRequested&&expanded){optionsRequested=false;picker.hidden=false;if(a.email)post('notes','list');}
  label(mic,s.micLabel);label(drop,s.micLabel+' · Drag to move');
  mic.disabled=!s.mic&&(!!s.model||!s.settings);
  if(!s.model&&!s.mic&&s.settings)label(mic,'Voice settings');
@@ -305,7 +305,7 @@ function place(){
  const w=bar.offsetWidth,h=bar.offsetHeight;
  terra.style.left=terra.style.top=pad+'px';
  const sig=w+','+h;
- if(lastSize!==sig){lastSize=sig;post('fit',w+2*pad,h+2*pad)}
+ if(lastSize!==sig){lastSize=sig;post('fit',w+2*pad,h+2*pad);}
 }
 function startDrag(node,resize){
  node.addEventListener('pointerdown',e=>{

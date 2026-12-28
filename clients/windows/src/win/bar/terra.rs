@@ -544,15 +544,16 @@ fn terra_bridge() {
         });
         let event = |update, expected: &str| {
             updates.send(update).unwrap();
-            BAR.with(|s| {
+            let state = BAR.with(|s| {
                 let mut slot = s.borrow_mut();
                 let b = slot.as_mut().unwrap();
                 b.tick();
                 b.sync_page();
-                assert_eq!(b.view.as_ref().unwrap().last["status"], expected);
-                assert_eq!(b.view.as_ref().unwrap().last["speaking"], expected == "Speaking");
                 assert!(!IsWindowVisible(b.stop).as_bool());
+                b.view.as_ref().unwrap().last.clone()
             });
+            assert_eq!(state["status"], expected);
+            assert_eq!(state["speaking"], expected == "Speaking");
         };
         use FrontendEvent as E;
         use Update::Event;

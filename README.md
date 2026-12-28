@@ -12,7 +12,7 @@ After installing, open **Dew** from the Start menu or desktop. Use **Dew Bar** o
 
 ## Run from source
 
-Start with the [Windows setup guide](clients/windows/README.md) and [bar controls](FLOATING_WINDOW_CURRENT_DESIGN.md). Update checks are disabled until a signed release is available.
+Start with the [Windows setup guide](clients/windows/README.md#terra-bar-with-local-speech) and [bar controls](FLOATING_WINDOW_CURRENT_DESIGN.md). Update checks are disabled until a signed release is available.
 
 - **Listen** with Whisper Large V3 Turbo or Shunya. Download and select a recognizer under **Voice**.
 - **Talk** using `/talk` for spoken replies from Libra. You can interrupt Dew while it speaks.
