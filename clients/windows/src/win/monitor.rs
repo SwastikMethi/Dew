@@ -71,7 +71,8 @@ fn forward(e: Option<UserEvent>) {
 }
 
 // Only physical input on the current Ripple window can arm its review controls.
-static REVIEW: Mutex<Option<(isize, Option<(Instant, bool)>)>> = Mutex::new(None);
+type ReviewGesture = Option<(Instant, bool)>;
+static REVIEW: Mutex<Option<(isize, ReviewGesture)>> = Mutex::new(None);
 
 pub(super) fn review(hwnd: Option<isize>) {
     if let Ok(mut slot) = REVIEW.lock() { *slot = hwnd.map(|h| (h, None)); }
