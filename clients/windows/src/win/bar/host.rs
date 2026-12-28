@@ -887,7 +887,11 @@ fn companion_bridge() {
                 dismiss()
                 rows.turbo.installed=rows['turbo-cuda'].installed=true
                 mountPage('models')
-                if(document.querySelector('[data-key=turboRepair]')?.options.length!==3)return
+                document.querySelector('[data-do=repairSpeech][data-id="0"]').click()
+                sheet.querySelector('input[value=gpu]').click()
+                if(!sheet.open||!sheet.querySelector('[data-do=confirmRepair]')||prefs.service.pending)return
+                sheet.querySelector('button.subtle[data-do=dismiss]').click()
+                if(sheet.open)return
                 const device=document.querySelector('[data-key=turboDevice]')
                 device.value='1'
                 device.dispatchEvent(new Event('change',{bubbles:true}))
@@ -903,7 +907,7 @@ fn companion_bridge() {
                 assert_eq!(host.app.as_ref().unwrap().last["planners"]["speech"]["rows"][name]["installed"], false);
                 for action in ["getSpeech", "repairSpeech"] {
                     let code = if action == "repairSpeech" {
-                        format!("if(!prefs.service.pending && document.querySelector('select[data-key={name}Repair]')){{const select=document.querySelector('select[data-key={name}Repair]');select.value='1';select.dispatchEvent(new Event('change',{{bubbles:true}}))}}")
+                        format!(r#"if(!prefs.service.pending && document.querySelector('[data-do=repairSpeech][data-id="{index}"]')){{actions.repairSpeech({index});document.querySelector('[data-do=confirmRepair]').click()}}"#)
                     } else {
                         format!(r#"if(!prefs.service.pending && document.querySelector('[data-do=getSpeech][data-id="{index}"]')){{actions.getSpeech({index});const choice=document.querySelector('[data-key=downloadDevice]');if(choice)choice.value='1';document.querySelector('[data-do=confirmSpeech]').click()}}"#)
                     };
