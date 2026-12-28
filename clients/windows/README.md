@@ -54,7 +54,8 @@ If GPU support is unavailable, the CPU option explains why.
 and reports a fallback if the worker starts on CPU. **CPU** skips optional
 GPU downloads. Use **Processing device** to change the choice later.
 **Enable GPU** keeps the installed CPU model. Libra needs additional GPU
-weights. Use **Repair** to verify the model or its GPU files separately.
+weights. Open **Repair…**, choose model or GPU files if both are installed,
+then select **Start repair**. Cancel closes the dialog without checking files.
 
 Recognition uses a private CUDA runtime on compatible NVIDIA PCs and otherwise runs on the CPU. The files live
 under `%LOCALAPPDATA%\Dew\speech`. Resume reuses interrupted downloads and

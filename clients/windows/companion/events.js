@@ -72,7 +72,7 @@ function speechRow(i){
  const active='<span class="active-label">'+I('Check')+'Active</span>'
  const downloading=prefs.service.progress?.speech
  const gpu=gpuInfo(i),issue=gpuIssue(i)
- const repair=select(speechKeys[i]+'Repair',['Repair','Repair model',...(gpu?.installed?['Repair GPU files']:[])],0,'Repair '+name+' files',prefs.service.pending)
+ const repair=btn('repairSpeech','Repair…','secondary',i,prefs.service.pending?'disabled':'')
  const loading=downloading===speechKeys[i]||downloading===speechKeys[i]+'-cuda'
  const controls=loading?downloadProgress():on?'<div class="row-actions">'+(i===2?'':prefs.voice===i?active:btn('use','Use','secondary',i))+(row?.installed?repair+ic('removeSpeech','Trash2','Remove '+name,i):'')+'</div>':
  btn('getSpeech',I('Download')+(row?.cached?'Resume':'Download'),'secondary',i,prefs.service.pending||!row||row.issue?'disabled':'')+(row?.cached?ic('removeSpeech','Trash2','Discard partial download',i):'')
@@ -163,6 +163,17 @@ const actions={
   const device=Number($('[data-key=downloadDevice]',sheet)?.value??1)
   dismiss()
   send('local','speech','pull',speechKeys[i],device)
+ },
+ repairSpeech(i){
+  const choices=gpuInfo(i)?.installed?
+   '<fieldset class="repair-files"><legend>Files to check</legend><label><input type="radio" name="files" value="model" checked> Model files</label><label><input type="radio" name="files" value="gpu"> GPU files</label></fieldset>':''
+  modal('Repair '+speechName(i),choices+note('Dew will check the files and download replacements only if needed.')+
+   '<div class="row-end">'+btn('dismiss','Cancel','subtle')+btn('confirmRepair','Start repair','primary',i)+'</div>')
+ },
+ confirmRepair(i){
+  const gpu=$('input[name=files]:checked',sheet)?.value==='gpu'
+  dismiss()
+  send('local','speech','repair',speechKeys[i]+(gpu?'-cuda':''))
  },
  removeSpeech(i){
   confirmAction('Remove model?',(i===2?'Libra':voices[i][0])+' and its runtime will be removed from this PC.','deleteSpeech','','Remove')
@@ -265,11 +276,8 @@ document.addEventListener('click',e=>{
 document.addEventListener('change',e=>{
  const key=e.target.dataset.key,value=+e.target.value
  if(key==='downloadDevice')return
- const repair=speechKeys.find(k=>key===k+'Repair'),i=speechKeys.findIndex(k=>key===k+'Device')
- if(repair){
-  e.target.value='0'
-  if(value)send('local','speech','repair',repair+(value===2?'-cuda':''))
- }else if(i>=0&&value!==1&&!gpuInfo(i)?.installed){
+ const i=speechKeys.findIndex(k=>key===k+'Device')
+ if(i>=0&&value!==1&&!gpuInfo(i)?.installed){
   e.target.value=String(prefs[key]??0)
   chooseDownload(i,value)
  }else if(key)change(key,value)
