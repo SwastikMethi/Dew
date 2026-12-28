@@ -150,7 +150,7 @@ def _capture(recognizer, replies, frames, continuous, live):
             result = live.poll()
             if result:
                 print(json.dumps(result), file=replies, flush=True)
-        if not vad._active and time.monotonic() - idle_since >= 12:
+        if not vad._active and not (live and live.pending) and time.monotonic() - idle_since >= 12:
             if not continuous:
                 print('{"text":""}', file=replies, flush=True)
                 return
@@ -199,10 +199,10 @@ def main() -> None:
     fallback = False
     shared = os.environ.get("TERRA_SHARED_STT") == "1"
     model = os.environ.get("TERRA_LOCAL_STT")
-    if shared and model not in ("shunya", "turbo"):
+    if (shared or model is not None) and model not in ("shunya", "turbo"):
         raise ValueError("Invalid local model")
     from .windows_shunya import Shunya, TrialError
-    if model in ("shunya", "turbo", "groq"):
+    if model in ("shunya", "turbo"):
         try:
             recognizer = Shunya(runtime.parent / "stt-trial", model)
         except Exception as exc:

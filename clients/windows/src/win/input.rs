@@ -190,12 +190,25 @@ fn input(r: &Record) -> Option<INPUT> {
 
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record]) -> usize {
+    send_checked(records, &mut None)
+}
+
+fn send_checked(records: &[Record], failure: &mut Option<String>) -> usize {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
     let inputs: Vec<INPUT> = records.iter().filter_map(input).collect();
     if inputs.is_empty() {
         return records.len();
     }
-    // SAFETY: a slice of fully initialized INPUT records.
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+    // Capture thread-local status before cleanup posts releases. Windows may leave it zero.
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let sent = SendInput(&inputs, size_of::<INPUT>() as i32) as usize;
+        if sent != inputs.len() && failure.is_none() {
+            let code = GetLastError().0;
+            *failure = Some(format!("SendInput: accepted {sent}/{} win32={code}", inputs.len()));
+        }
+        sent
+    }
 }
 
 /// The virtual screen and the foreground thread's keyboard layout.
@@ -221,16 +234,43 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+// WebView children can belong to another process. Check their host and owned popups too.
+fn outside_dew(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GA_ROOTOWNER, GetAncestor};
+    // SAFETY: read-only queries. Disappearing windows fail closed.
+    let handles = unsafe { [hwnd, GetAncestor(hwnd, GA_ROOT), GetAncestor(hwnd, GA_ROOTOWNER)] };
+    handles.into_iter().all(|h| {
+        let pid = probe::pid_of(h);
+        pid != 0 && pid != std::process::id()
+    })
+}
+
+fn check_companion_target(events: &[PlannedEvent]) -> Result<(), String> {
+    let mut cursor = POINT::default();
+    let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: read the active input queue and pointer without attaching to either.
+    unsafe {
+        GetCursorPos(&mut cursor).map_err(|e| format!("GetCursorPos: HRESULT={:08X}", e.code().0))?;
+        GetGUIThreadInfo(0, &mut gui).map_err(|_| "Input target unavailable")?;
+    }
+    let pointer_ok = |x: f64, y: f64| {
+        let at = POINT { x: x.floor() as i32, y: y.floor() as i32 };
+        // SAFETY: hit test only. A window holding mouse capture can receive clicks elsewhere.
+        (gui.hwndCapture.is_invalid() || outside_dew(gui.hwndCapture))
+            && outside_dew(unsafe { WindowFromPoint(at) })
+    };
+    keys::require_on_target(events, (cursor.x.into(), cursor.y.into()), &pointer_ok,
+        outside_dew(gui.hwndActive) && outside_dew(gui.hwndFocus))
+        .map_err(|_| "Dew cannot control its own window".into())
+}
+
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         let bar_active = super::bar::active();
         let takeover = super::doodle::takeover_count();
         if bar_active {
-            if super::bar::owns_foreground() {
-                return Err("Drive stopped because Dew has focus".into());
-            }
             let mut point = POINT::default();
-            unsafe { GetCursorPos(&mut point).map_err(|e| e.to_string())?; }
+            unsafe { GetCursorPos(&mut point).map_err(|e| format!("GetCursorPos: HRESULT={:08X}", e.code().0))?; }
             for event in events {
                 match event {
                     PlannedEvent::MouseMove { x, y } => {
@@ -294,8 +334,16 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| {
+            let hwnd = HWND(w as *mut _);
+            (!bar_active || outside_dew(hwnd)) && target.is_none_or(|t| owned_by(hwnd, t))
+        };
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let mut failure = None;
+        // Relocation can put the bar over the other end of a drag. Recheck both ends.
+        if bar_active {
+            check_companion_target(events)?;
+        }
         let driven = keys::drive(
             events,
             screen,
@@ -303,7 +351,11 @@ impl WinInput {
             &mut self.held,
             &mut |records| {
                 if bar_active {
-                    super::doodle::send_if_current(takeover, records, send)
+                    let sent = super::doodle::send_if_current(takeover, records, |batch| send_checked(batch, &mut failure));
+                    if sent == 0 && failure.is_none() {
+                        failure = Some("interrupted: pointer moved before SendInput".into());
+                    }
+                    sent
                 } else {
                     self.doodle.dispatch(records, send)
                 }
@@ -318,7 +370,7 @@ impl WinInput {
             },
         );
         self.held_layout.after_batch(&self.held, layout);
-        driven?;
+        driven.map_err(|error| failure.unwrap_or(error))?;
         Ok("hid-events")
     }
 }
@@ -406,6 +458,7 @@ impl Input for WinInput {
     }
 
     fn input_epoch(&self) -> u64 { monitor::user_input_count() }
+    fn motion_epoch(&self) -> u32 { super::doodle::takeover_count() }
 
     fn restore_bar_focus(&self, window: usize, owner: TargetBinding, epoch: u64) {
         use windows::Win32::UI::WindowsAndMessaging::{GetLastActivePopup, SetForegroundWindow};
@@ -415,6 +468,13 @@ impl Input for WinInput {
             && epoch != u64::MAX && self.input_epoch() == epoch && super::bar::owns_foreground() {
             unsafe { let _ = SetForegroundWindow(saved); }
         }
+    }
+
+    fn keyboard_window(&self) -> Option<usize> {
+        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: query the foreground input queue without attaching to it.
+        unsafe { GetGUIThreadInfo(0, &mut gui).ok()?; }
+        (!gui.hwndFocus.0.is_null()).then_some(gui.hwndFocus.0 as usize)
     }
 
     fn focused_window(&self) -> Option<usize> {
@@ -502,7 +562,7 @@ impl Input for WinInput {
         if summary.len() > 4096 || summary.chars().any(char::is_control) {
             return false;
         }
-        let message = HSTRING::from(format!("Allow this Freefall action?\n\n{summary}"));
+        let message = HSTRING::from(format!("Allow this Dew action?\n\n{summary}"));
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         use windows::core::{PCWSTR, s};
         let flags = MB_YESNO | MB_DEFBUTTON2 | MB_TOPMOST;
@@ -572,6 +632,40 @@ impl WinInput {
 }
 
 #[test]
+#[ignore = "Requires an interactive Windows desktop with a visible taskbar"]
+fn companion_focus_allows_external_pointer_only() {
+    use freefall_client_core::{lines::Button, plan::PlannedEvent::*};
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+    use windows::core::w;
+    super::init().unwrap();
+    // Only run the preflight. No global input goes to the taskbar or the desktop.
+    unsafe {
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).unwrap();
+        let mut rect = RECT::default();
+        GetWindowRect(taskbar, &mut rect).unwrap();
+        let external = MouseMove { x: ((rect.left + rect.right)/2).into(), y: ((rect.top + rect.bottom)/2).into() };
+        let dashboard = CreateWindowExW(WS_EX_TOPMOST, w!("STATIC"), w!("Dew focus check"),
+            WS_POPUP | WS_VISIBLE, 40, 40, 180, 120, None, None, None, None).unwrap();
+        let child = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE,
+            0, 0, 100, 60, Some(dashboard), None, None, None).unwrap();
+        let _ = SetForegroundWindow(dashboard);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(child));
+        assert_eq!(GetForegroundWindow(), dashboard);
+        let own = MouseMove { x: 60., y: 60. };
+        let down = MouseDown { button: Button::Left };
+        let up = MouseUp { button: Button::Left };
+        check_companion_target(&[external.clone(), down.clone(), up.clone()]).unwrap();
+        check_companion_target(&[external.clone(), Scroll { dx: 0, dy: 1 }]).unwrap();
+        assert!(check_companion_target(&[own.clone(), down.clone(), up.clone()]).is_err());
+        assert!(check_companion_target(&[external, down, own, up.clone()]).is_err());
+        assert!(check_companion_target(&[Unicode { text: "test".into() }]).is_err());
+        assert!(check_companion_target(&[KeyDown { key: "return".into() }]).is_err());
+        check_companion_target(&[up]).unwrap();
+        DestroyWindow(dashboard).unwrap();
+    }
+}
+
+#[test]
 fn browser_preview_checks_links_without_launching() {
     use freefall_client_core::backend::Input;
     let input = WinInput::default();
@@ -584,12 +678,11 @@ fn browser_preview_checks_links_without_launching() {
 #[ignore = "interactive desktop and built freefall-windows.exe required"]
 fn terra_pointer_tracks_drive_and_releases_without_bar() {
     use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::w;
     super::init().unwrap();
     let mut input = WinInput::default();
     input.doodle.prepare().unwrap();
     unsafe {
-        let overlay = FindWindowW(w!("STATIC"), w!("Terra pointer")).unwrap();
+        let overlay = input.doodle.test_window();
         let mut p = POINT::default();
         GetCursorPos(&mut p).unwrap();
         let event = PlannedEvent::MouseMove { x: p.x as f64, y: p.y as f64 };

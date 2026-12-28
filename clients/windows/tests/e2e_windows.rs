@@ -107,8 +107,11 @@ struct Fixture {
     out: Receiver<String>,
 }
 
-fn fixture() -> Fixture {
+fn fixture() -> Fixture { named_fixture("") }
+
+fn named_fixture(name: &str) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_freefall-fixture"))
+        .env("DEW_FIXTURE_BUTTON", name)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -293,6 +296,8 @@ fn private_background_session_types_and_presses_through_ui_automation() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the fixture saw no press");
     assert_eq!(pressed, "pressed name=hello from freefall");
+    assert!(matches!(fx.out.recv_timeout(Duration::from_millis(500)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "expected exactly one press");
 
     // Privacy: the secret never left the client, nothing else was read.
     let mut seen = Vec::new();
@@ -470,4 +475,113 @@ fn guide_cues_keep_focus_and_skip_passwords() {
         b.ax.guide(line, &m, target).unwrap_or_else(|e| panic!("{line}: {e}"));
         assert_eq!(state(), before);
     }
+}
+
+// Exercise only the fixture's UIA Invoke pattern. Never post global pointer or keyboard input.
+#[test]
+fn drive_review_counts_only_permitted_fixture_presses() {
+    if !enabled() { return; }
+    win::init().unwrap();
+    for name in ["Search", "Next", "Settings", "Cancel", "Send"] {
+        let fx = named_fixture(name);
+        let target = win::find_target("freefall-fixture").unwrap();
+        assert_eq!(target.pid, fx.pid);
+        let mut b = win::backends(Some(target), false).unwrap();
+        let read = |ax: &mut dyn Accessibility| {
+            let tree = ax.tree(target, [0.,0.,4096.,4096.], [4096,4096]).unwrap();
+            privacy::element_table(&tree, target, [4096,4096]).0.into_iter()
+                .find(|el| el.role == "button" && el.title.as_deref() == Some(name)).unwrap()
+        };
+        let el = read(b.ax.as_mut());
+        let decision = Command::new(std::env::var("FREEFALL_PYTHON").unwrap())
+            .env("DEW_WINDOWS_HOST","1").env("FREEFALL_TERRA_PORTABLE","1")
+            .args(["-I","-B","-c",r#"
+import asyncio, json, sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from freefall.server.dispatch import WireGate
+from freefall.config import Config
+from freefall.safety.gate import TypedLine
+from freefall.commands import parse_line
+el = json.loads(sys.argv[1])
+async def run():
+    for answer in ['denied','target_changed',True]:
+        s = SimpleNamespace(cfg=Config(), mode='drive', platform='windows', owner=True,
+            held=set(),state={},typed_line=TypedLine(),cmd_id='c1',label=AsyncMock(),
+            request=AsyncMock(return_value=answer),emit=AsyncMock(),trace_bar=Mock())
+        gate = WireGate(s, None)
+        gate.terra_request = 'click ' + el['title']
+        cmd = parse_line('press #1',elements={1:el})
+        verdict = await gate.check(cmd)
+        sensitive = el['title']=='Send'
+        assert s.request.await_count == int(sensitive)
+        if sensitive and answer is not True:
+            assert verdict.action=='deny' and gate.failure_code==answer
+        else:
+            assert verdict.action=='allow'
+            print('once')
+            return
+asyncio.run(run())
+"#]).arg(serde_json::to_string(&el).unwrap()).output().unwrap();
+        assert!(decision.status.success(), "{}", String::from_utf8_lossy(&decision.stderr));
+        assert_eq!(String::from_utf8_lossy(&decision.stdout).trim(), "once");
+        assert_eq!(read(b.ax.as_mut()), el);
+        b.ax.act(target, &el, &AxAction::Press).unwrap();
+        assert_eq!(fx.out.recv_timeout(Duration::from_secs(3)).unwrap(), "pressed name=");
+        assert!(fx.out.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+}
+
+#[test]
+fn visual_fixture_click_counts_one_effect() {
+    if !enabled() { return; }
+    use freefall_client_core::{lines, plan};
+    win::init().unwrap();
+    let fx = named_fixture("Search");
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    let mut b = win::backends(None, false).unwrap();
+    let region = b.capture.display_bounds(1).unwrap();
+    let capture = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, region, &[]).unwrap();
+    let frame = b.capture.grab(1, &capture).unwrap();
+    let map = plan::Mapping { region, frame: [frame.width, frame.height] };
+    let before = b.capture.desktop_view(1, false).unwrap();
+    // Supply the scripted planner with physical pixels even on a scaled desktop.
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetDlgItem, GetWindowRect};
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: read-only fixture queries with a valid output buffer.
+    unsafe {
+        let hwnd = FindWindowW(windows::core::w!("FreefallFixture"), None).unwrap();
+        GetWindowRect(GetDlgItem(Some(hwnd), 3).unwrap(), &mut rect).unwrap();
+    }
+    let x = (((rect.left + rect.right) as f64 / 2. - region[0]) * frame.width as f64 / region[2]) as i64;
+    let y = (((rect.top + rect.bottom) as f64 / 2. - region[1]) * frame.height as f64 / region[3]) as i64;
+    let line = format!("click {x} {y}");
+    let result = Command::new(std::env::var("FREEFALL_PYTHON").unwrap())
+        .env("DEW_WINDOWS_HOST", "1").env("FREEFALL_TERRA_PORTABLE", "1")
+        .args(["-I", "-B", "-c", r#"
+import asyncio, sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from freefall.commands import parse_line
+from freefall.config import Config
+from freefall.safety.gate import TypedLine
+from freefall.server.dispatch import WireGate
+from freefall.types import Frame
+s = SimpleNamespace(cfg=Config(), mode="drive", platform="windows", owner=True, local=False,
+    target_app=None, capture_mode="screen", held=set(), state={}, typed_line=TypedLine(),
+    cmd_id="c1", label=AsyncMock(), request=AsyncMock(), emit=AsyncMock(), trace_bar=Mock())
+g = WireGate(s, None)
+g.terra_request = "Open Chrome"
+v = asyncio.run(g.check(parse_line(sys.argv[1]), Frame(b"", 1920, 1080, 0), "Task: Open Chrome"))
+assert v.action == "allow" and s.request.await_count == 0
+"#, &line]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let live = b.capture.desktop_view(1, true).unwrap();
+    assert!(before.matches(&live, (x, y), &map));
+    let events = plan::plan(&lines::parse(&line).unwrap(), &map).unwrap();
+    // Confine all native messages to the disposable fixture on a shared test machine.
+    assert_eq!(b.input.post(&events, Mode::Background, Some(target)).unwrap(), "pid-events");
+    assert_eq!(fx.out.recv_timeout(Duration::from_secs(3)).unwrap(), "pressed name=");
+    assert!(fx.out.recv_timeout(Duration::from_millis(150)).is_err());
 }

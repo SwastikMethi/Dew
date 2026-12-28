@@ -45,38 +45,9 @@ def test_failure_stops_queue():
     assert events == ["PLAYING 3 0"]
 
 
-def test_cloud_rejects_redirects_and_bad_audio(monkeypatch):
-    import http.client
-    from freefall.audio.windows_tts import cloud_pcm, wav
+def test_invalid_pcm():
+    from freefall.audio.windows_tts import wav
 
-    class Endpoint:
-        status = 302
-
-        def __init__(self, host, timeout):
-            assert host == "api.openai.com" and timeout == 10
-
-        def request(self, method, url, body, headers):
-            assert method == "POST" and url == "/v1/audio/speech"
-            assert headers["Authorization"] == "Bearer dummy"
-
-        def getresponse(self):
-            return self
-
-        def getheader(self, *_):
-            return "audio/pcm"
-
-        def read(self, limit):
-            return b"x" * limit
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(http.client, "HTTPSConnection", Endpoint)
-    with pytest.raises(ValueError):
-        cloud_pcm("Hello", "dummy")
-    Endpoint.status = 200
-    with pytest.raises(ValueError):
-        wav(cloud_pcm("Hello", "dummy"))
     for invalid in (b"", b"x"):
         with pytest.raises(ValueError):
             wav(invalid)
@@ -84,7 +55,7 @@ def test_cloud_rejects_redirects_and_bad_audio(monkeypatch):
 
 
 @pytest.mark.parametrize("selection", ["local", "cloud"])
-def test_worker_recovers_offline_once(monkeypatch, capsys, selection):
+def test_worker_stays_local_even_with_legacy_selection(monkeypatch, capsys, selection):
     import io
     import sys
     import types
@@ -93,7 +64,7 @@ def test_worker_recovers_offline_once(monkeypatch, capsys, selection):
 
     from freefall.audio import windows_tts as tts
 
-    played, attempts, rendered = [], [], []
+    played, rendered = [], []
 
     class Engine:
         def __init__(self, *_):
@@ -103,28 +74,22 @@ def test_worker_recovers_offline_once(monkeypatch, capsys, selection):
             rendered.append(text)
             return np.zeros(48), 24000
 
-    def offline(text, _):
-        attempts.append(text)
-        raise TimeoutError
-
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(sys, "argv", ["worker", ".", ".", selection])
     monkeypatch.setattr(sys, "stdin", io.StringIO('[0,"First."]\n[1,"First. Second."]\n[2,"Third."]\n[0,"Discard."]\n'))
-    monkeypatch.setattr(tts, "credential", lambda: "dummy")
-    monkeypatch.setattr(tts, "cloud_pcm", offline)
+    monkeypatch.setattr("socket.socket.connect", lambda *_: pytest.fail("Remote speech attempt"))
     monkeypatch.setitem(sys.modules, "kokoro_onnx", types.SimpleNamespace(Kokoro=Engine))
     monkeypatch.setitem(sys.modules, "sounddevice", None)
     monkeypatch.setitem(sys.modules, "winsound", types.SimpleNamespace(
         SND_MEMORY=4, SND_NODEFAULT=2, PlaySound=lambda audio, _: played.append(audio),
     ))
     tts.main()
-    assert attempts == (["First."] if selection == "cloud" else [])
     assert len(played) == 3
-    if selection == "local" and rendered[0] == "Hi.":
+    if rendered[0] == "Hi.":
         rendered.pop(0)
     assert rendered == ["First.", "Second.", "Third.", "Discard."]
     lines = capsys.readouterr().out.splitlines()
-    assert lines == (["LOCAL"] if selection == "cloud" else []) + [
+    assert lines == [
         "PLAYING 1 0", "PLAYING 1 1", "DONE 1 2", "PLAYING 2 0", "DONE 2 1",
     ]
 
@@ -203,3 +168,15 @@ def test_libra_cuda_single_phrase(monkeypatch):
     assert list(chunks("मैं देख रही हूँ। Chrome is ready.")) == ["मैं देख रही हूँ।", "Chrome is ready."]
     assert voice.create("हिंदी")[1] == voice.create("Chrome")[1] == 24000
     assert calls == [{"model": "local", "backend": "cuda", "batch_size": 1}]
+
+
+def test_libra_reserves_recognizer_memory(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from freefall.audio.windows_tts import Libra
+
+    cuda = SimpleNamespace(is_available=lambda: True, mem_get_info=lambda: (1_249_999_999, 4_000_000_000))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setitem(sys.modules, "libra_tts", SimpleNamespace(LibraTTS=lambda **kw: pytest.fail("GPU full")))
+    with pytest.raises(RuntimeError, match="insufficient free VRAM"):
+        Libra(tmp_path / "libra-cuda/voice-models/libra")

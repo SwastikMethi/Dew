@@ -69,3 +69,51 @@ def test_safety_diagnostics_keep_control_and_matched_rule_without_secrets(tmp_pa
     assert rows[0]["cmd_id"] == "c_test"
     assert "privateValue" not in log.path.read_text()
     assert rows[1]["control_name"] == "[redacted]"
+
+
+def test_companion_reused_session(tmp_path, monkeypatch):
+    import asyncio
+    from brain_host import as_brain_host
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("DEW_WINDOWS_HOST", "1")
+    monkeypatch.setenv("DEW_COMPANION_LOGS", "1")
+    settings = tmp_path / "Dew/settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    folder = settings.parent / "Diagnostics/Detailed"
+    for owner in (False, True):
+        session = Session(Config())
+        session.owner = owner
+        asyncio.run(session.create({"platform": "windows", "capabilities": ["memory.proposals"]}))
+        session.trace_bar("input", text="before")
+        assert not folder.exists()
+        settings.write_text('{"detailedLogs":true}')
+        session.trace_bar("input", text="open notes")
+        if not owner:
+            assert not folder.exists()
+            settings.unlink()
+    session.trace_bar("action", line="click", frame="screen pixels")
+    session.trace_bar("error", message="password abc")
+    session.trace_bar("input", text="second task")
+    path, = folder.glob("*.jsonl")
+    data = path.read_text()
+    assert all(s in data for s in ("open notes", "click", "second task", "[redacted]"))
+    assert not any(s in data for s in ("before", "screen pixels", "abc"))
+    for state in ("false", "1", '"true"'):
+        settings.write_text('{"detailedLogs":' + state + '}')
+        session.trace_bar("input", text="after")
+        assert path.read_text() == data
+    path.unlink()
+    settings.write_text('{"detailedLogs":true}')
+    session.trace_bar("input", text="again")
+    session.telemetry.close()
+    new, = folder.glob("*.jsonl")
+    assert "again" in new.read_text() and "session_end" in new.read_text()
+    new.unlink()
+    folder.rmdir()
+    folder.touch()
+    session.trace_bar("input", text="failed")
+    assert session.telemetry.failed

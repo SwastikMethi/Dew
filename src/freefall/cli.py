@@ -1807,6 +1807,24 @@ def cmd_serve(args):
     from .server import serve
 
     cfg = _config_from_args(args)
+    if "DEW_PLANNER_URL" in os.environ and getattr(args, "provider", None):
+        from .windows_models import destination
+
+        vendor, _ = split_spec(cfg.provider)
+        url = os.environ.pop("DEW_PLANNER_URL")
+        if vendor == "ollama":
+            from . import windows_local
+
+            if cfg.provider != args.provider or split_spec(cfg.provider)[1] not in windows_local.MODELS:
+                raise SystemExit("Unexpected managed model")
+            _job, _worker, server = windows_local.start()
+            os.environ["FREEFALL_OLLAMA_BASE_URL"] = server + "/v1"
+            cfg.key_envs["ollama"] = []
+        elif url != destination(vendor, url) or cfg.provider != args.provider:
+            raise SystemExit("Planner destination changed")
+        elif vendor != "chatgpt":
+            os.environ[f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL"] = url
+            cfg.key_envs[vendor] = ["DEW_PLANNER_KEY"]
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
     if getattr(args, "only_named_hosted", False):

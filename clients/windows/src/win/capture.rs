@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame};
+use freefall_client_core::backend::{Capture, DesktopView, Frame};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -246,6 +246,7 @@ fn monitors() -> Vec<Monitor> {
 }
 
 pub struct WinCapture {
+    pointer: Option<super::doodle::Doodle>,
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
@@ -272,6 +273,7 @@ impl WinCapture {
             return Err("capture: no monitor".into());
         }
         Ok(WinCapture {
+            pointer: None,
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
             monitors,
@@ -355,6 +357,25 @@ impl Capture for WinCapture {
         self.refresh_layout();
     }
 
+    fn desktop_view(&mut self, display: u32, live: bool) -> Option<DesktopView> {
+        if self.target.is_some() { return None; }
+        if live { self.monitor_stream(display).ok()?; }
+        let monitor = self.monitors.get(display.checked_sub(1)? as usize)?;
+        let img = self.streams.get(&-(display as isize))?.last.as_ref()?;
+        let (w, h) = (img.width as usize, img.height as usize);
+        if w == 0 || h == 0 || self.display_bounds(display)?[2..] != [w as f64, h as f64] {
+            return None;
+        }
+        // One RGB sample per 4x4 pixels, scaled up for larger monitors.
+        let step = w.max(h).div_ceil(512).max(4);
+        let size = [w.div_ceil(step), h.div_ceil(step)];
+        let mut pixels = Vec::with_capacity(size[0] * size[1]);
+        for row in img.data.chunks_exact(w * 4).step_by(step) {
+            pixels.extend(row.chunks(4 * step).map(|p| [p[0], p[1], p[2]]));
+        }
+        Some(DesktopView { monitor: monitor.handle.0 as isize, size, pixels })
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors
@@ -387,6 +408,18 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        let frame = self.capture_frame(display, plan);
+        if frame.is_err() || !super::bar::active() {
+            self.pointer.take();
+        } else if self.pointer.is_none() {
+            self.pointer = super::doodle::session().ok();
+        }
+        frame
+    }
+}
+
+impl WinCapture {
+    fn capture_frame(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;

@@ -77,6 +77,17 @@ fn element_recovery_only_retries_actions_known_not_to_have_run() {
         assert_eq!(result.is_ok(), !ambiguous && !focus_changed);
         assert_eq!(calls.get(), if ambiguous || focus_changed { 1 } else { 2 });
         assert_eq!(clicks.get(), usize::from(!ambiguous && !focus_changed));
+        c.bar = true;
+        let previous = (calls.get(), clicks.get());
+        let error = c.run_element(&cmd, &Line::PressElement { n: 1 }).unwrap_err();
+        assert_eq!(error.contains("action may have occurred"), ambiguous);
+        assert_eq!((calls.get(), clicks.get()), (previous.0 + 1, previous.1));
+        c.frames.push_back((2, m, Some(123)));
+        let mut fresh = cmd;
+        fresh.frame_seq = Some(2);
+        let retry = c.run_element(&fresh, &Line::PressElement { n: 1 });
+        assert_eq!(retry.is_ok(), !ambiguous && !focus_changed);
+        assert_eq!(clicks.get(), previous.1 + usize::from(!ambiguous && !focus_changed));
     }
 }
 
@@ -135,9 +146,9 @@ fn refused_and_replayed_approvals_cannot_post() {
     let (backends, _) = crate::fakes::backends(None);
     let mut c = Client::new(ClientConfig::new("test"), transport, backends);
     let request = ConfirmRequest { confirm_id: "unique".into(), cmd_id: Some("c1".into()),
-        summary: "Voice: Close this window".into(), countdown_s: 60.0 };
+        approval_line: None, summary: "Voice: Close this window".into(), countdown_s: 60.0 };
     assert_eq!(c.approval_target(true).err(), Some("Select a window and retry."));
-    c.answer_voice(&request, None).unwrap();
+    c.answer_voice(&request, None, CancelReason::Denied, Instant::now()).unwrap();
     let cmd: WireCommand = serde_json::from_value(json!({"cmd_id":"c1","line":"press alt+f4"})).unwrap();
     for _ in 0..2 {
         assert!(c.run(&cmd).unwrap_err().starts_with("Approval missing"));
@@ -262,6 +273,23 @@ fn another_freefall(error: String) -> String {
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
+
+struct Observation {
+    seq: u32,
+    table: u32,
+    focus: Option<(Vec<i32>, String, String)>,
+    keyboard: Option<usize>,
+    view: Option<crate::backend::DesktopView>,
+}
+
+fn protected_at(nodes: &[privacy::AxNode], point: (i64, i64)) -> bool {
+    nodes.iter().any(|node| {
+        let [x, y, w, h] = node.rect;
+        (node.secure && x <= point.0 && point.0 < x + w && y <= point.1 && point.1 < y + h)
+            || protected_at(&node.children, point)
+    })
+}
+
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -307,8 +335,11 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    observations: VecDeque<Observation>,
+    last_command: Option<String>,
     table_serial: u32,
     request_epoch: u64,
+    unavailable_button: Option<(TargetBinding, isize, u64, u32, AxElement)>,
     awaiting_replan: bool,
     active_window: Option<(TargetBinding, isize)>,
     arbiter: InputArbiter,
@@ -318,7 +349,7 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
-    approval: Option<(String, ApprovalTarget, String)>,
+    approval: Option<(String, ApprovalTarget, String, Option<String>, Instant)>,
     pub(crate) requested_target: Option<ApprovalTarget>,
     approval_commands: std::collections::HashSet<String>,
     pub(crate) last_confirmation: Option<String>,
@@ -397,6 +428,10 @@ impl<T: Transport> Client<T> {
             tabs: self.b.ax.tabs(), windows: Vec::new(), file: None})
     }
 
+    pub(crate) fn restore_review_focus(&self, target: &ApprovalTarget) {
+        self.b.input.restore_bar_focus(target.window, target.process, self.request_epoch);
+    }
+
     pub(crate) fn verify_action(&mut self, action: &str) -> Result<ApprovalTarget, &'static str> {
         let mut current = self.approval_target(true)?;
         let requested = self.requested_target.as_ref().ok_or("Select the intended window and retry.")?;
@@ -427,12 +462,14 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn answer_voice(&mut self, request: &crate::protocol::ConfirmRequest,
-                               target: Option<ApprovalTarget>) -> Result<(), String> {
+                               target: Option<ApprovalTarget>, reason: CancelReason, deadline: Instant) -> Result<(), String> {
         self.approval = request.cmd_id.clone()
             .filter(|id| !id.is_empty() && self.approval_commands.insert(id.clone()))
-            .zip(target).map(|(id, target)| (id, target, request.summary.clone()));
+            .zip(target).filter(|_| Instant::now() < deadline)
+            .map(|(id, target)| (id, target, request.summary.clone(), request.approval_line.clone(), deadline));
         self.send(ev::CONFIRM_REPLY, &ConfirmReply {
             confirm_id: request.confirm_id.clone(), approved: self.approval.is_some(),
+            reason: (self.approval.is_none() && request.approval_line.is_some()).then_some(reason),
         })
     }
 
@@ -454,8 +491,11 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            observations: VecDeque::new(),
+            last_command: None,
             table_serial: 0,
             request_epoch: 0,
+            unavailable_button: None,
             awaiting_replan: false,
             active_window: None,
             arbiter: InputArbiter::new(),
@@ -689,6 +729,7 @@ impl<T: Transport> Client<T> {
         self.approval = None;
         if self.bar {
             self.awaiting_replan = false;
+            self.unavailable_button = None;
             self.request_epoch = self.b.input.input_epoch();
             self.requested_target = if self.direct_voice && self.cfg.mode == Mode::Drive {
                 self.request_snapshot(true)
@@ -728,6 +769,7 @@ impl<T: Transport> Client<T> {
             frame_seq: Some(self.seq),
             mode: Some(Mode::Drive),
             target: None,
+            reviewed_table: None,
             element: None,
         })?;
         Ok(())
@@ -755,6 +797,7 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let focus = self.b.input.focused_window();
+        let keyboard = (self.bar && self.desktop_drive()).then(|| self.b.input.keyboard_window()).flatten();
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
         let focus = focus.filter(|_| focus == self.b.input.focused_window());
@@ -799,13 +842,12 @@ impl<T: Transport> Client<T> {
             && self.cfg.owner_token.is_some()
             && let Some((pointer, frontmost_app)) = self.b.input.drive_state()
         {
-            let state = ClientState {
+            let mut state = serde_json::to_value(ClientState {
                 held: self.b.input.held(),
                 frontmost_app,
                 pointer,
                 drive_consent: Some(true),
-            };
-            self.send(ev::CLIENT_STATE, &state)?;
+            }).map_err(|e| e.to_string())?;
             if self.desktop_drive() {
                 let active = self.b.ax.foreground();
                 if self.active_window != active {
@@ -813,12 +855,34 @@ impl<T: Transport> Client<T> {
                     self.last_table = None;
                     self.active_window = active;
                 }
+                let mut focus = None;
                 if let Some((target, _)) = active {
                     self.send_table(target, seq, plan.region, size)?;
+                    if self.bar {
+                        focus = self.b.ax.keyboard_focus();
+                        if let Some((_, role, title)) = &focus {
+                            let context = self.last_table.as_ref().and_then(|(els, _)| els.iter()
+                                .find(|el| el.role == *role && el.title.as_ref() == Some(title)))
+                                .and_then(|el| el.dialog.clone());
+                            state["ax_focus"] = serde_json::to_value(crate::protocol::brain::AxFocus {
+                                role: role.clone(), title: title.chars().take(200).collect(), context,
+                                after_cmd: self.last_command.clone(),
+                            }).map_err(|e| e.to_string())?;
+                        }
+                    }
                 } else {
                     self.publish_table(seq, size, Vec::new(), false)?;
                 }
+                if self.bar {
+                    self.observations.push_back(Observation {
+                        seq, table: self.table_serial, keyboard,
+                        focus,
+                        view: self.b.capture.desktop_view(display, false),
+                    });
+                    while self.observations.len() > KEEP_FRAMES { self.observations.pop_front(); }
+                }
             }
+            self.send(ev::CLIENT_STATE, &state)?;
         }
         Ok(true)
     }
@@ -920,7 +984,7 @@ impl<T: Transport> Client<T> {
                     // The runner owns playback and the mic. Never pump recursively here.
                     return Ok(());
                 }
-                let approved = if self.stopped || self.direct_voice || self.bar {
+                let approved = if self.stopped || self.direct_voice {
                     false
                 } else if self.cfg.owner_token.is_some()
                     && self.cfg.platform.as_deref() == Some("windows")
@@ -942,7 +1006,7 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
+                        confirm_id: r.confirm_id.clone(), reason: None,
                         approved,
                     },
                 )?;
@@ -1008,7 +1072,7 @@ impl<T: Transport> Client<T> {
                     self.last_table = None;
                     refresh = true;
                 } else {
-                    result.error = Some("Focus changed or input interrupted. Select the intended window and retry.".into());
+                    result.error = Some(format!("Replan interrupted: {}", result.error.as_deref().unwrap_or_default()));
                 }
             }
             refresh |= result.ok && lines::parse(&c.line).is_ok_and(|line| line.posts_input());
@@ -1063,6 +1127,7 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let results = std::mem::take(&mut self.finished);
+        self.last_command = results.last().map(|r| r.cmd_id.clone());
         self.results.extend(results.iter().cloned());
         self.send(ev::COMMAND_RESULTS, &CommandResults { results })
     }
@@ -1095,12 +1160,16 @@ impl<T: Transport> Client<T> {
         let mut recycle = None;
         let mut verified = None;
         if self.approval_commands.contains(&c.cmd_id) {
-            let Some((id, mut target, summary)) = self.approval.take() else {
+            let Some((id, mut target, summary, line, deadline)) = self.approval.take() else {
                 return Err("Approval missing or already consumed".into());
             };
+            if line.is_some_and(|line| line != c.line) || Instant::now() >= deadline {
+                return Err("Approval expired: target changed".into());
+            }
             let file = target.file.take();
             let (kind, spec) = action_spec(&summary);
-            if id != c.cmd_id || !same_request(&target, &self.approval_target(false)?, kind)
+            let live = self.approval_target(false).map_err(|_| "Approval expired: target changed")?;
+            if id != c.cmd_id || !same_request(&target, &live, kind)
                 || self.approval_interrupted()? || self.voice_pending() {
                 return Err("Approval expired: target changed".into());
             }
@@ -1117,8 +1186,8 @@ impl<T: Transport> Client<T> {
             if c.line.trim().eq_ignore_ascii_case("press alt+f4") {
                 closing = Some(target.window);
             }
-        } else {
-            self.approval = None;
+        } else if self.approval.take().is_some() {
+            return Err("Command differs from the verified action".into());
         }
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
@@ -1178,6 +1247,7 @@ impl<T: Transport> Client<T> {
             }
             self.awaiting_replan = false;
         }
+        if !line.is_element() { self.unavailable_button = None; }
         if line.is_element() {
             if self.bar && self.direct_voice && self.desktop_drive() && self.element_target().is_none() {
                 return Err(FOCUS_CHANGED.into());
@@ -1202,6 +1272,62 @@ impl<T: Transport> Client<T> {
             && (focus.is_none() || *focus != self.b.input.focused_window())
         {
             return Err(FOCUS_CHANGED.into());
+        }
+        if self.bar && self.direct_voice && self.desktop_drive()
+            && (line.point().is_some() || matches!(line, Line::Type { .. } | Line::Press { .. } | Line::Hold { .. }))
+        {
+            let observed = self.observations.iter().find(|o| o.seq == seq).ok_or("stale_target")?;
+            let epoch = self.b.input.input_epoch();
+            let motion = self.b.input.motion_epoch();
+            let display = self.cfg.scope.display();
+            let app = self.element_target();
+            let nodes = app.and_then(|a| self.b.ax.tree(a, mapping.region, mapping.frame).ok());
+            if let Some(start) = line.point() {
+                let table = format!("t{}", observed.table);
+                let old = self.tables.iter().find(|t| t.0 == table).map(|t| t.1.as_slice()).unwrap_or_default();
+                let live = nodes.as_ref().zip(app).map(|(tree, a)| privacy::element_table(tree, a, mapping.frame).0);
+                let view = observed.view.as_ref().ok_or("stale_target")?;
+                let current = self.b.capture.desktop_view(display, true).ok_or("stale_target")?;
+                let check = |point: (i64, i64)| {
+                    if !view.matches(&current, point, mapping) { return Err("stale_target"); }
+                    if matches!(line, Line::Move { .. } | Line::Scroll { .. }) { return Ok(()); }
+                    if nodes.as_ref().is_some_and(|tree| protected_at(tree, point)) {
+                        return Err("bad_command: password");
+                    }
+                    let (x, y) = point;
+                    let hit = |els: &[AxElement]| els.iter().filter(|e| e.x <= x && e.y <= y
+                        && x < e.x + e.w && y < e.y + e.h).min_by_key(|e| e.w * e.h).cloned();
+                    let before = hit(old);
+                    let now = live.as_deref().and_then(hit);
+                    if before.as_ref().is_some_and(|el| el.enabled == Some(false))
+                        || now.as_ref().is_some_and(|el| el.enabled == Some(false))
+                        || (now.is_some() && (before != now || c.reviewed_table.as_ref() != Some(&table)))
+                        || (verified.is_some() && (before.is_none() || before != now)) {
+                        return Err("stale_target");
+                    }
+                    Ok(())
+                };
+                check(start)?;
+                if let Line::Drag { x2, y2, .. } = line { check((x2, y2))?; }
+            } else {
+                let now = nodes.as_ref().and_then(|_| self.b.ax.keyboard_focus());
+                if [now.as_ref(), observed.focus.as_ref()].into_iter().flatten().any(|f| f.1 == "password") {
+                    return Err("bad_command: password".into());
+                }
+                if app.is_none() || observed.keyboard.is_none() || observed.keyboard != self.b.input.keyboard_window()
+                    || now != observed.focus {
+                    return Err("stale_target".into());
+                }
+                self.b.capture.refresh();
+            }
+            if self.b.capture.display_bounds(display) != Some(mapping.region)
+                || self.b.input.focused_window() != *focus || self.element_target() != app {
+                return Err(FOCUS_CHANGED.into());
+            }
+            if epoch == u64::MAX { return Err("interrupted: the input hooks are lost".into()); }
+            if self.b.input.input_epoch() != epoch { return Err("interrupted: user takeover".into()); }
+            if self.b.input.motion_epoch() != motion { return Err("interrupted: pointer moved during review".into()); }
+            if self.voice_pending() { return Err("interrupted: speech detected".into()); }
         }
         let events = plan::plan(&line, mapping)?;
         if self.cfg.mode == Mode::DryRun {
@@ -1451,7 +1577,11 @@ impl<T: Transport> Client<T> {
                 && (e.h - el.h).abs() <= 1
                 && e.dialog == el.dialog
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let mut matches = now.into_iter().filter(same);
+        let current = matches.next().ok_or("stale_target")?;
+        if self.bar && self.direct_voice && self.desktop_drive() && matches.next().is_some() {
+            return Err("stale_target".into());
+        }
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1489,10 +1619,30 @@ impl<T: Transport> Client<T> {
         }
         let epoch = self.b.input.input_epoch();
         let foreground = self.b.ax.foreground();
-        let mut via = self.b.ax.act(target, &current, &action);
-        if matches!(action, AxAction::Press) && current.role == "button" && self.cfg.mode == Mode::Drive
-            && via.as_ref().is_err_and(|e| e.starts_with("uia: unavailable:"))
-        {
+        let seq = c.frame_seq.or(c.seq);
+        let button = matches!(action, AxAction::Press) && current.role == "button" && self.cfg.mode == Mode::Drive;
+        let fallback = self.unavailable_button.take().is_some_and(|(app, window, input, old, el)| {
+            button && app == target && same(&el) && foreground == Some((app, window))
+                && input == epoch && seq.is_some_and(|new| new > old)
+        });
+        let mut via = if fallback {
+            Err("uia: unavailable: ax-press".to_owned())
+        } else {
+            self.b.ax.act(target, &current, &action)
+        };
+        let unavailable = |e: &String| e.starts_with("uia: unavailable:") || e.starts_with("bad_command: element has no press action");
+        // A companion fallback needs a new, separately gated press on the same button.
+        if self.bar && !fallback {
+            if button && via.as_ref().is_err_and(unavailable)
+                && let (Some((app, window)), Some(seq)) = (foreground, seq)
+                && app == target && self.frames.iter().any(|f| f.0 == seq && f.2 == Some(window as usize))
+                && self.b.input.focused_window() == Some(window as usize)
+            {
+                self.unavailable_button = Some((app, window, epoch, seq, current));
+            }
+            return via.map(|v| json!({ "via": v, "element": read_back }));
+        }
+        if button && via.as_ref().is_err_and(unavailable) {
             let frame_window = self.frames.iter().find(|f| Some(f.0) == c.frame_seq.or(c.seq)).and_then(|f| f.2);
             let unchanged = |this: &Self| {
                 foreground.is_some_and(|(owner, hwnd)| owner == target
@@ -1509,7 +1659,7 @@ impl<T: Transport> Client<T> {
             let refreshed = matches.next().ok_or("stale_target")?;
             if matches.next().is_some() { return Err("Ambiguous target; check before retrying.".into()); }
             if refreshed.enabled == Some(false) || !unchanged(self) { return Err("Target changed; check before retrying.".into()); }
-            via = self.b.ax.act(target, &refreshed, &action);
+            if !fallback { via = self.b.ax.act(target, &refreshed, &action); }
             if via.as_ref().is_err_and(|e| e.starts_with("uia: unavailable:")) {
                 let tree = self.b.ax.tree(target, m.region, m.frame)?;
                 let (fresh, _) = privacy::element_table(&tree, target, m.frame);
@@ -1629,7 +1779,7 @@ mod tests {
 const FOCUS_CHANGED: &str = "off_target_window: foreground changed since the frame";
 
 pub(crate) fn replan_error(error: Option<&str>) -> bool {
-    matches!(error, Some("stale_target" | FOCUS_CHANGED))
+    matches!(error, Some("stale_target" | "no_frame_mapping" | FOCUS_CHANGED))
 }
 
 type Tab = (String, bool, Vec<i32>);
@@ -1783,4 +1933,176 @@ fn context_keeps_history_and_only_complete_notes() {
     let full = conversation_context(&["短".repeat(1999-base.len()), "overflow".into()]);
     assert_eq!(full.chars().count(), 2000);
     assert!(full.ends_with('短'));
+}
+
+#[test]
+fn ripple_review_binds_one_effect_and_preserves_mute() {
+    use crate::backend::{Input, VoiceEvent};
+    use crate::runner::{ApprovalInput::*, FrontendEvent, ask_voice};
+    use std::{rc::Rc, cell::Cell};
+    struct Fixture {
+        starts: Rc<Cell<usize>>,
+        changed: Rc<Cell<bool>>,
+        voice: Cell<u64>,
+    }
+    impl Input for Fixture {
+        fn name(&self) -> &'static str { "fixture" }
+        fn focused_window(&self) -> Option<usize> { Some(42) }
+        fn window_title(&self) -> Option<String> { Some(if self.changed.get() {"Other"} else {"Fixture"}.into()) }
+        fn post(&mut self, _: &[plan::PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> { panic!() }
+        fn release_all(&mut self) -> Result<Vec<String>, String> { Ok(vec![]) }
+        fn start_voice(&mut self) -> Result<(), String> {
+            self.starts.set(self.starts.get()+1);
+            Err("not installed".into())
+        }
+        fn poll_voice(&self) -> Result<Option<VoiceEvent>, String> {
+            if self.voice.get() == 0 {
+                self.voice.set(1);
+                Ok(Some(VoiceEvent::Transcript("yes".into(), 1, true, None)))
+            } else { Ok(None) }
+        }
+        fn voice_onset(&self) -> u64 { self.voice.get() % 2 }
+        fn accept_voice(&mut self, _: u64) { self.voice.set(2); }
+    }
+    for case in ["approve", "deny", "changed", "late", "mic", "voice", "different", "lost", "stop"] {
+        let app = TargetBinding { pid: 42, start_time: 7 };
+        let (mut b, handles) = crate::fakes::backends(Some(app));
+        let changed = Rc::new(Cell::new(false));
+        let starts = Rc::new(Cell::new(0));
+        b.input = Box::new(Fixture { starts: starts.clone(), changed: changed.clone(), voice: Cell::new(0) });
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        cfg.scope = CaptureScope::Private { display: 1, binding: app, name: "Fixture".into() };
+        let (transport, _brain) = crate::transport::mem_pair();
+        let mut c = Client::new(cfg, transport, b);
+        let m = Mapping { region: [0., 0., 100., 100.], frame: [100, 100] };
+        c.frames.push_back((1, m, Some(42)));
+        handles.tree.borrow_mut().push(crate::privacy::AxNode { role: "button".into(), title: Some("Send".into()),
+            enabled: true, owner: Some(app), rect: [10, 10, 20, 20], ..Default::default() });
+        let tree = c.b.ax.tree(app, m.region, m.frame).unwrap();
+        c.tables.push_back(("t1".into(), privacy::element_table(&tree, app, m.frame).0));
+        c.mic_active = case=="voice";
+        c.echo_protected = c.mic_active;
+        let request = ConfirmRequest { confirm_id:"one".into(), cmd_id:Some("c1".into()),
+            approval_line:Some("press #1".into()), summary:"Voice: Send the message".into(),
+            countdown_s: if case=="late" {0.} else {3.} };
+        let mut pending = None;
+        let mut ui = |event| if let FrontendEvent::Approval(_, prompt, active, tx) = event {
+            assert!(prompt.contains("Fixture"));
+            assert_eq!(active, case=="voice");
+            match case {
+                "lost" => {}
+                "voice" => pending = Some(tx),
+                "deny" => tx.send(Deny).unwrap(),
+                "stop" => tx.send(Cancel).unwrap(),
+                _ => {
+                    if case=="changed" { changed.set(true); }
+                    if case=="mic" { tx.send(Mic).unwrap(); }
+                    tx.send(Approve).unwrap();
+                    tx.send(Approve).unwrap();
+                }
+            }
+        };
+        ask_voice(&mut c, &mut Some(&mut ui), &request).unwrap();
+        assert_eq!(starts.get(), usize::from(case=="mic"));
+        assert_eq!(c.mic_active, case=="voice");
+        let cmd: WireCommand = serde_json::from_value(json!({"cmd_id":"c1","mode":"drive","frame_seq":1,
+            "line":if case=="different" {"press #2"} else {"press #1"},"element":{"table":"t1","n":1}})).unwrap();
+        let ok = matches!(case, "approve" | "voice" | "mic");
+        assert_eq!(c.run(&cmd).is_ok(), ok, "{case}");
+        assert!(c.run(&cmd).is_err());
+        assert_eq!(handles.acted.borrow().len(), usize::from(ok));
+    }
+}
+
+#[test]
+fn ripple_visual_gestures_require_a_current_shared_view() {
+    use crate::backend::{Accessibility, Input};
+    use crate::privacy::AxNode;
+    use std::{cell::Cell, rc::Rc};
+    const APP: TargetBinding = TargetBinding { pid: 42, start_time: 7 };
+    struct Ax(Rc<Cell<&'static str>>);
+    impl Accessibility for Ax {
+        fn foreground(&self) -> Option<(TargetBinding, isize)> { Some((APP, 123)) }
+        fn keyboard_focus(&self) -> Option<(Vec<i32>, String, String)> {
+            (self.0.get() == "password").then(|| (vec![], "password".into(), String::new()))
+        }
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            let name = self.0.get();
+            if name == "unavailable" { return Err("no controls".into()); }
+            if name == "empty" { return Ok(vec![]); }
+            let y = if name == "Search" { 100 } else { 740 };
+            Ok(vec![AxNode { role: "button".into(), title: Some(name.into()), enabled: true,
+                secure: name == "password", owner: Some(APP), rect: [880, y, 40, 40], ..Default::default() }])
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> { panic!() }
+    }
+    struct Recorder(Rc<Cell<usize>>, Rc<Cell<usize>>);
+    impl Input for Recorder {
+        fn name(&self) -> &'static str { "visual" }
+        fn focused_window(&self) -> Option<usize> { Some(123) }
+        fn keyboard_window(&self) -> Option<usize> { Some(self.1.get()) }
+        fn drive_state(&self) -> Option<(Point, Option<String>)> { Some((Point { x: 0., y: 0. }, None)) }
+        fn post(&mut self, events: &[plan::PlannedEvent], mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String> {
+            assert_eq!(mode, Mode::Drive);
+            assert_eq!(target, None);
+            if let Some(plan::PlannedEvent::MouseMove { x, y }) = events.first() {
+                assert_eq!((*x, *y), (900.5, 760.5));
+            }
+            self.0.set(self.0.get() + events.len());
+            Ok("hid-events")
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> { Ok(vec![]) }
+    }
+    let mut cfg = ClientConfig::new("freefall-windows/0.3");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    cfg.owner_token = Some("fixture".into());
+    let (mut b, _) = crate::fakes::backends(None);
+    let events = Rc::new(Cell::new(0));
+    let keyboard = Rc::new(Cell::new(1));
+    let control = Rc::new(Cell::new("Search"));
+    b.ax = Box::new(Ax(control.clone()));
+    b.input = Box::new(Recorder(events.clone(), keyboard.clone()));
+    let (t, _peer) = crate::transport::mem_pair();
+    let mut c = Client::new(cfg, t, b);
+    c.direct_voice = true;
+    c.bar = true;
+    let command = |seq: u32, line: &str| serde_json::from_value(json!({
+        "cmd_id":"c1","mode":"drive","frame_seq":seq,"line":line
+    })).unwrap();
+    for name in ["Search", "empty", "unavailable"] {
+        control.set(name);
+        assert!(c.capture_once().unwrap());
+        for (line, count) in [("click 900 760", 3), ("double 900 760", 5), ("drag 900 760 200 200", 4),
+                              ("scroll 900 760 0 120", 2), ("press return", 2), ("press space", 2),
+                              ("press ctrl+l", 4), ("type \"Google Chrome\"", 1)] {
+            events.set(0);
+            c.run(&command(c.seq, line)).unwrap_or_else(|e| panic!("{name} {line}: {e}"));
+            assert_eq!(events.get(), count);
+        }
+    }
+    events.set(0);
+    let click = command(c.seq, "click 900 760");
+    let typing = command(c.seq, "type \"test\"");
+    control.set("Send");
+    assert!(c.run(&click).is_err());
+    control.set("password");
+    assert!(c.run(&click).unwrap_err().contains("password"));
+    assert!(c.run(&typing).unwrap_err().contains("password"));
+    control.set("empty");
+    keyboard.set(2);
+    assert!(c.run(&typing).is_err());
+    let changed = |c: &mut Client<_>, i| {
+        c.observations.back_mut().unwrap().view.as_mut().unwrap().pixels[i] = [255; 3];
+    };
+    changed(&mut c, 20 * 128 + 20);
+    assert!(c.run(&command(c.seq, "drag 900 760 200 200")).is_err());
+    changed(&mut c, 76 * 128 + 90);
+    assert!(c.run(&click).is_err());
+    assert!(c.run(&command(c.seq, "click 1300 760")).is_err());
+    for _ in 0..KEEP_FRAMES { c.capture_once().unwrap(); }
+    assert_eq!(c.run(&click).unwrap_err(), "no_frame_mapping");
+    assert_eq!(events.get(), 0);
 }

@@ -234,6 +234,7 @@ const REFRESH: &str = "token?grant_type=refresh_token";
 
 #[derive(Default)]
 pub(super) struct Account {
+    paused: bool,
     notes: Notes,
     project: Option<Project>,
     session: Option<Session>,
@@ -268,6 +269,7 @@ impl Account {
         let project = std::env::var("DEW_SUPABASE_URL")
             .ok()
             .and_then(|url| Project::new(&url, &std::env::var("DEW_SUPABASE_PUBLISHABLE_KEY").ok()?))
+            .or_else(|| Project::new(option_env!("DEW_BUNDLED_URL")?, option_env!("DEW_BUNDLED_KEY")?))
             .or_else(workspace_project);
         let mut account = Self {
             project,
@@ -277,10 +279,31 @@ impl Account {
         account
     }
 
+    pub(super) fn vault(&self) -> Option<impl FnOnce(Value) -> Result<Value, u32> + Send + 'static + use<>> {
+        if self.retry {
+            return None;
+        }
+        let p = self.project.clone()?;
+        let token = self.session.as_ref()?.access.clone();
+        Some(move |body: Value| {
+            if body.is_null() {
+                (p.rest)(
+                    &p,
+                    "GET",
+                    "/rest/v1/provider_connections?select=provider,destination,model,revision",
+                    body,
+                    &token,
+                )
+            } else {
+                (p.rest)(&p, "POST", "/rest/v1/rpc/dew_connection", body, &token)
+            }
+        })
+    }
+
     pub(super) fn display(&self) -> Value {
-        json!({"justSaved":self.notes.saved_at.is_some_and(|at| at.elapsed()<Duration::from_millis(2400)), "proposal":self.notes.approval.as_ref().map(|(id,n,_,_)|json!({"id":id,"body":n["body"],"project_name":n["project_name"]})),
+        json!({"paused":self.paused,"justSaved":self.notes.saved_at.is_some_and(|at| at.elapsed()<Duration::from_millis(2400)), "proposal":self.notes.approval.as_ref().map(|(id,n,_,_)|json!({"id":id,"body":n["body"],"project_name":n["project_name"]})),
         "notes":self.notes.rows,"sync":self.notes.status,"saving":self.notes.pending.is_some(),"configured":self.project.is_some(),"email":self.session.as_ref().map(|s|&s.email),
-            "code":!self.challenge.is_empty(),"pending":self.pending.is_some(),"clearFailed":self.clear_failed,
+            "code":!self.challenge.is_empty() && !self.pending.as_ref().is_some_and(|(path,_)| *path==OTP),"pending":self.pending.is_some(),"clearFailed":self.clear_failed,
             "retry":self.retry,"message":self.message,"epoch":self.epoch})
     }
 
@@ -472,6 +495,14 @@ impl Account {
         self.session = Some(session);
         self.notes(&json!(["notes", "list"]));
     }
+}
+
+#[cfg(test)]
+pub(super) fn packaged_account() -> Account {
+    let project = Project::new(option_env!("DEW_BUNDLED_URL").unwrap(), option_env!("DEW_BUNDLED_KEY").unwrap()).unwrap();
+    let settings = http(&project, "GET", "/auth/v1/settings", Value::Null, None).unwrap();
+    assert_eq!(settings["external"]["email"], true);
+    Account { project: Some(project), ..Default::default() }
 }
 
 #[cfg(test)]
@@ -774,7 +805,7 @@ impl Notes {
 impl Account {
     pub(super) fn recall(&mut self, request: String, tx: Reply) {
         self.dismiss();
-        if self.session.is_none() || self.retry {
+        if !self.learning() {
             return;
         }
         if self.notes.pending.is_some() {
@@ -794,7 +825,11 @@ impl Account {
             return;
         }
         let action = m[1].as_str().unwrap_or_default();
-        if matches!(action, "short" | "edit" | "delete") {
+        if self.paused && matches!(action, "approve" | "add" | "short" | "edit") {
+            self.notes.status = "Resume memory before saving.";
+            return;
+        }
+        if matches!(action, "add" | "short" | "edit" | "delete") {
             self.dismiss()
         }
         match action {
@@ -805,6 +840,21 @@ impl Account {
                 }
             }
             "list" => self.sync("GET", String::new(), Value::Null),
+            "add" => {
+                let body = m[2].as_str().unwrap_or_default().trim();
+                if secret(body) || !valid_body(body, false) {
+                    self.notes.status = "Check note length and content.";
+                    return;
+                }
+                let Ok(id) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+                    return;
+                };
+                self.sync(
+                    "POST",
+                    String::new(),
+                    json!({"kind":"preference","topic_key":format!("manual_{}",id.as_nanos()),"body":body}),
+                );
+            }
             "short" => self.sync(
                 "POST",
                 String::new(),
@@ -851,11 +901,7 @@ impl Account {
                 if method != "GET" {
                     status = match (p.rest)(&p, method, &format!("{TABLE}{filter}"), body, &access) {
                         Ok(v) if v.as_array().is_some_and(|a| a.len() == 1 && valid_row(&a[0], &owner)) => {
-                            if method == "DELETE" {
-                                "Deleted."
-                            } else {
-                                "Saved."
-                            }
+                            if method == "DELETE" { "Deleted." } else { "Saved." }
                         }
                         Ok(v) if v == json!([]) => "Note changed or deleted elsewhere. Your change was not saved.",
                         Err(409) => "Note already exists. Review the latest version.",
@@ -992,6 +1038,23 @@ mod note_tests {
         finish(a);
         rx.try_recv().ok().and_then(Result::ok).unwrap_or_default()
     }
+    #[test]
+    fn paused_memory_drops_pending_recall_and_rejects_new_saves() {
+        let mut a = device();
+        a.notes(&json!(["notes", "add", "  "]));
+        assert!(a.notes.pending.is_none());
+        let (tx, rx) = mpsc::channel();
+        a.recall("hello".into(), tx);
+        a.pause(true);
+        finish(&mut a);
+        assert!(rx.try_recv().is_err());
+        assert!(!a.learning());
+        a.notes(&json!(["notes", "add", "Prefer bullet points"]));
+        assert!(a.notes.pending.is_none());
+        a.pause(false);
+        assert!(a.learning());
+    }
+
     #[test]
     fn two_devices_and_stale_edits() {
         let (mut a, mut b) = (device(), device());
@@ -1252,8 +1315,17 @@ fn secret(text: &str) -> bool {
 }
 
 impl Account {
+    pub(super) fn pause(&mut self, paused: bool) {
+        self.paused = paused;
+        if paused {
+            self.dismiss();
+            self.notes.waiting = None;
+            self.notes.recall = None;
+        }
+    }
+
     pub(super) fn learning(&self) -> bool {
-        self.session.is_some() && !self.retry
+        !self.paused && self.session.is_some() && !self.retry
     }
     pub(super) fn dismiss(&mut self) {
         self.notes.turn = None;

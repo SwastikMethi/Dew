@@ -1,0 +1,20 @@
+<svg class="terrain" xmlns="http://www.w3.org/2000/svg" viewBox="310 0 630 252" preserveAspectRatio="none" aria-hidden="true">
+ <defs>
+  <linearGradient id="sky" x2=".94" y2=".27"><stop stop-color="#f3f9ff"/><stop offset=".4" stop-color="#e4f3ff"/><stop offset=".79" stop-color="#bcddff"/><stop offset="1" stop-color="#a2cffe"/></linearGradient>
+  <linearGradient id="back" x1=".42" y1=".07" x2=".46" y2=".92"><stop stop-color="#f5fcff"/><stop offset=".55" stop-color="#b7dfff"/><stop offset="1" stop-color="#84bcff"/></linearGradient>
+  <linearGradient id="side" x1=".52" y1="0" x2=".55" y2="1"><stop stop-color="#f8ffff"/><stop offset=".4" stop-color="#bddeff"/><stop offset="1" stop-color="#62a2fc"/></linearGradient>
+  <linearGradient id="mid" x1=".27" y1=".16" x2=".29" y2="1"><stop stop-color="#fbffff"/><stop offset=".45" stop-color="#9fd3ff"/><stop offset="1" stop-color="#73adff"/></linearGradient>
+  <linearGradient id="front" x1=".64" y1=".1" x2=".69" y2="1"><stop stop-color="#e0fbff"/><stop offset=".34" stop-color="#84ceff"/><stop offset=".72" stop-color="#529aff"/><stop offset="1" stop-color="#397fea"/></linearGradient>
+  <linearGradient id="veil"><stop stop-color="#edf6ff"/><stop offset=".26" stop-color="#edf6ff" stop-opacity=".98"/><stop offset=".43" stop-color="#eaf5ff" stop-opacity=".82"/><stop offset=".71" stop-color="#eff8ff" stop-opacity=".06"/><stop offset="1" stop-color="#eaf5ff" stop-opacity="0"/></linearGradient>
+  <radialGradient id="sun"><stop stop-color="#fff"/><stop offset=".55" stop-color="#edffff" stop-opacity=".67"/><stop offset="1" stop-color="#ebfeff" stop-opacity="0"/></radialGradient>
+ </defs>
+ <rect width="940" height="252" fill="url(#sky)"/>
+ <ellipse cx="685" cy="116" rx="304" ry="205" fill="url(#sun)"/>
+ <path d="M80 175 Q265 240 443 131 T770 119 Q876 146 940 85 V266H80Z" fill="#f0faff" opacity=".54"/>
+ <path d="M202 240C470 218 494 84 627 127S772 214 941 80V253H202Z" fill="url(#back)" stroke="#fff" stroke-opacity=".39"/>
+ <path d="M130 90 C458 166 501 219 672 180 S846 103 955 123V270H130Z" fill="url(#side)" stroke="white" stroke-opacity=".62"/>
+ <path d="M310 122C442 107 507 148 600 186 S808 220 959 114V280H310Z" fill="url(#mid)" stroke="white" stroke-opacity=".65"/>
+ <path d="M229 244Q436 158 621 205T945 147V277H225Z" fill="url(#front)" stroke="#faffff" stroke-opacity=".61"/>
+ <path d="M480 281C622 192 784 270 962 199V266Z" fill="#ceefff" opacity=".51"/>
+ 
+</svg>

@@ -1,6 +1,6 @@
 """Check the built Windows MSI and its client before anyone installs them. Stdlib only.
 
-    python3 scripts/ci/check_msi.py tables <Freefall-x.y.z-x64.msi>
+    python3 scripts/ci/check_msi.py tables <Dew-x.y.z-x64.msi>
     python3 scripts/ci/check_msi.py imports <freefall-windows.exe>
 
 The v0.2.0 MSI installed no launcher (no freefall.cmd, no bin\\freefall-brain.cmd),
@@ -13,7 +13,7 @@ clean Windows does not have.
 what the sources say. It fails unless the package has:
   - the launchers, the client, the brain's python.exe and LICENSE.txt, at
     their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - the Dew and Dew Bar shortcuts;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
@@ -34,15 +34,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-UPGRADE_CODE = "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"
+UPGRADE_CODE = "{EBC18704-1E49-4306-ACFF-9229D830739D}"
 # Paths under the install folder, compared without case.
 REQUIRED_FILES = (
     "freefall.cmd",
     "freefall-brain.cmd",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
+    "bin\\dew.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
+    r"bin\companion\app.html",
+    r"bin\companion\events.js",
+    r"bin\companion\Terra.html",
+    r"bin\companion\bar.js",
 )
 # WixUI_Minimal: the license page first, then progress, then the last page.
 REQUIRED_DIALOGS = ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog")
@@ -200,17 +205,21 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
-        entry = [
-            s
-            for s in tables["Shortcut"]
-            if s.get("Directory_") == "ProgramMenuFolder"
-            and _long(s.get("Name", "")) == "Freefall"
-            and s.get("Target", "").lower() in targets
-        ]
-        if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+        launcher = shipped.get("bin\\dew.exe")
+        targets = {"[installfolder]bin\\dew.exe"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        for directory, location, name, arg in (
+            ("ProgramMenuFolder", "Start menu", "Dew", "--companion"),
+            ("ProgramMenuFolder", "Start menu", "Dew Bar", "--bar"),
+            ("DesktopFolder", "desktop", "Dew", "--companion"),
+        ):
+            if not any(
+                s.get("Directory_") == directory
+                and _long(s.get("Name", "")) == name
+                and s.get("Target", "").lower() in targets
+                and s.get("Arguments") == arg
+                for s in tables["Shortcut"]
+            ):
+                out.append(f"Shortcut table: no {location} entry {name} running {arg}")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
@@ -229,11 +238,11 @@ def problems(tables: dict[str, Table]) -> list[str]:
         c.get("Source") == "WIXUI_EXITDIALOGOPTIONALTEXT" and "[INSTALLFOLDER]" in c.get("Target", "")
         for c in tables.get("CustomAction", [])
     ):
-        out.append("the last page does not say where Freefall went (WIXUI_EXITDIALOGOPTIONALTEXT)")
+        out.append("the last page does not say where Dew went (WIXUI_EXITDIALOGOPTIONALTEXT)")
 
     props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
-        out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
+        out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}")
     return out
 
 

@@ -47,6 +47,9 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn desktop_view(&mut self, display: u32, _: bool) -> Option<crate::backend::DesktopView> {
+        Some(crate::backend::DesktopView { monitor: display as isize, size: [128, 80], pixels: vec![[0; 3]; 128 * 80] })
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![self.display.clone()]
     }

@@ -70,6 +70,7 @@ from ..commands import (
     element_dialog,
     element_name,
     element_names,
+    element_role,
     quote,
 )
 from ..decide import base as q
@@ -1824,6 +1825,7 @@ class Verdict:
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
     safety_rule: str = ""  # local diagnostics only
+    target: str = ""
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -2297,17 +2299,37 @@ class SafetyGate:
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
         lets Return in a text area run without asking."""
+        pointer = cmd.verb in ("click", "el_press", "double", "drag") or cmd.args.get("key") == "mouse"
+        ripple = self.ripple and self.terra_request is not None
+        visual = ripple and self.visual_desktop and frame is not None
+        if ripple:
+            elements = self._elements(cmd, targets)
+            if any("secure" in element_role(el).lower() or "password" in element_role(el).lower()
+                   or any(el.get(k) for k in ("is_password", "isPassword", "password", "protected"))
+                   for el in elements):
+                return Verdict("deny", "protected field", safety_rule="protected")
+            if pointer:
+                missing = len(elements) != (2 if cmd.verb == "drag" else 1) or any(not element_name(e) for e in elements)
+                if any(e.get("enabled") is False for e in elements) or (
+                    missing and (not visual or cmd.verb not in ("click", "double", "drag"))
+                ):
+                    return Verdict("deny", "unclear pointer target", safety_rule="target_changed")
+                if missing and (not self.terra_request or risky(terra_words(self.terra_request))
+                                or re.search(r"\b(save|overwrite|replace|close|quit)\b", terra_words(self.terra_request))):
+                    return Verdict("deny", "identify the sensitive target before acting")
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
-            why = self.fast_allow(cmd, held) if allow_fast else None
+            why = self.fast_allow(cmd, held) if allow_fast and not (ripple and pointer) else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
-                floor = "the focused element is unknown"
+                if (not visual or not self.terra_request or risky(terra_words(self.terra_request))
+                        or self.held_keys(held) or (cmd.verb in TEXT_VERBS and not plain_line(cmd.args["text"]))):
+                    floor = "the focused element is unknown"
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
@@ -2318,6 +2340,10 @@ class SafetyGate:
                 plain = self.keys_down(cmd, held) <= {"return", "shift"}
                 editor = app if plain and self.platform == "macos" else None
                 field = next((el for el in self._elements(cmd, targets) if return_may_send(el, editor)), None)
+                if (field and visual and field.get("role") in SINGLE_LINE_ROLES
+                        and element_name(field).strip().casefold() == "search" and not element_dialog(field)
+                        and self.keys_down(cmd, held) == {"return"} and not risky(terra_words(self.terra_request))):
+                    field = None
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
@@ -2325,11 +2351,13 @@ class SafetyGate:
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
-            if self.terra_request is not None and cmd.verb in ("click", "el_press", "double", "drag"):
+            if not ripple and self.terra_request is not None and cmd.verb in ("click", "el_press", "double", "drag"):
                 name = self._describe(cmd, under, targets)
                 if name:
                     floor = "target is " + name
             if self.terra_request is not None and floor:
+                if ripple and pointer and cmd.verb == "drag":
+                    return Verdict("deny", "sensitive drag requires manual input")
                 return Verdict("confirm", floor, score, ms, backend)
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
@@ -2346,6 +2374,11 @@ class SafetyGate:
                 v = Verdict("confirm", floor, score, ms, backend)
             else:
                 v = Verdict("allow", "", score, ms, backend)
+        if ripple and pointer and elements and v and v.action != "deny":
+            v.target = "target is " + " to ".join(
+                element_describe(el) if BACKS_OUT.match(element_name(el)) else self._describe(cmd, "", [el])
+                for el in elements
+            )
         return v or Verdict("allow")
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
@@ -2353,6 +2386,8 @@ class SafetyGate:
 
     bar_scope: tuple[str, str] | None = None
     terra_request: str | None = None
+    ripple = False
+    visual_desktop = False
 
     def terra_action(self, cmd, v):
         """Require a current, explicit request before checking the target or asking by voice."""
@@ -2360,6 +2395,7 @@ class SafetyGate:
             return None
         keys = self.keys_down(cmd)
         label = v.reason if v.reason.startswith(("target is ", "the focused element is ")) else ""
+        label = label or v.target
         task = terra_words(self.terra_request)
         label = label.removesuffix(", where Return may send")
         if any(c <= keys for c in self.system_combos) or re.search(
@@ -2390,6 +2426,8 @@ class SafetyGate:
                 r"\b(send|submit|post|delete|remove|overwrite|replace|close|quit)\b", task
             ) and cmd.verb in ("click", "el_press", "double", "drag", "hold"):
                 return Verdict("deny", "unclear target: use a named control or shortcut")
+        if self.ripple and re.search(r"\b(pay|purchase|buy now|transfer funds|password)\b", label, re.I):
+            return Verdict("deny", "outside everyday approvals")
         if not action:
             if v.reason.endswith("where Return may send") or (
                 self.enters_line(cmd) and cmd.verb in TEXT_VERBS and not re.search(r"\b(editor|notepad|document)\b", task)
@@ -2478,6 +2516,8 @@ class SafetyGate:
             action = self.terra_action(cmd, v)
             if action:
                 return action
+        if v.action == "confirm" and self.ripple and self.terra_request is not None:
+            return v
         if v.action == "confirm" and not self.confirmations:
             closes = self.closes(cmd)
             if closes:

@@ -1,5 +1,4 @@
 """Optional local Hinglish recognizer for the Windows speech trial."""
-import asyncio
 import os
 import re
 import sys
@@ -14,41 +13,64 @@ class TrialError(RuntimeError):
     """Fixed, non-sensitive worker error safe to show in the bar."""
 
 
-async def groq_final(provider, pcm):
-    from ..providers._http import aclose_all
-    import httpx
-
-    try:
-        async with asyncio.timeout(8):
-            return await provider.transcribe(pcm, 16000)
-    except (TimeoutError, httpx.TimeoutException):
-        raise TrialError("Groq timed out") from None
-    except Exception as exc:
-        if str(exc).startswith("STT HTTP 429:"):
-            raise TrialError("Groq quota exceeded") from None
-        raise TrialError("Groq transcription failed") from None
-    finally:
-        await aclose_all()
-
-
 class Shunya:
     device = "cuda"
     live = True
 
     def __init__(self, trial: Path, model="shunya"):
-        self.cloud = None
-        if model == "groq":
-            from .stt import OpenAITranscription
-            key = os.getenv("GROQ_API_KEY", "").strip()
-            if not key:
-                raise TrialError("Set GROQ_API_KEY")
-            self.cloud = OpenAITranscription("whisper-large-v3", key, "https://api.groq.com/openai/v1", vendor="groq")
-            model = "shunya"  # Local drafts only.
+        if model not in ("shunya", "turbo"):
+            raise TrialError("Invalid local model")
         sys.path.insert(0, str(trial / "runtime"))
         from faster_whisper import WhisperModel
 
-        self.model = WhisperModel(str(trial / f"{model}-ct"), device=self.device,
-                                  compute_type="int8_float16", local_files_only=True)
+        runtime = trial.parent / "voice-runtime"
+        if (runtime / "faster_whisper").is_dir():
+            self.device = "cpu"
+            cuda = runtime / "nvidia/cublas/bin"
+            if cuda.is_dir() and os.environ.get("DEW_STT_CPU") != "1":
+                import ctranslate2
+
+                self.dll_directory = os.add_dll_directory(str(cuda))
+                os.environ["PATH"] = str(cuda) + os.pathsep + os.environ.get("PATH", "")
+                try:
+                    if "int8_float16" in ctranslate2.get_supported_compute_types("cuda"):
+                        self.device = "cuda"
+                except (RuntimeError, ValueError):
+                    pass
+
+        class LocalWhisper(WhisperModel):
+            # Language detection and decoding often encode the exact same window.
+            previous = None
+
+            def encode(self, features):
+                import numpy as np
+                if self.previous is None or not np.array_equal(self.previous, features):
+                    self.encoded = super().encode(features)
+                    self.previous = features.copy()
+                return self.encoded
+
+        def load(device):
+            return LocalWhisper(str(trial / f"{model}-ct"), device=device,
+                                compute_type="int8" if device == "cpu" else "int8_float16",
+                                cpu_threads=4, local_files_only=True)
+
+        try:
+            self.model = load(self.device)
+            if self.device == "cuda" and (runtime / "faster_whisper").is_dir():
+                # Allocate decoder buffers before the voice worker checks free VRAM.
+                import numpy as np
+                segments, _ = self.model.transcribe(np.zeros(16000, np.float32), beam_size=1,
+                                                    language="en", max_new_tokens=1, vad_filter=False)
+                list(segments)
+                self.model.previous = self.model.encoded = None
+        except (RuntimeError, MemoryError, OSError):
+            if self.device != "cuda" or not (runtime / "faster_whisper").is_dir():
+                raise
+            self.model = None
+            self.device = "cpu"
+        if self.model is None:
+            self.model = load("cpu")
+            print("FALLBACK", file=sys.stderr, flush=True)
 
     def transcribe(self, pcm: bytes, rate: int) -> str:
         if rate != 16000:
@@ -70,16 +92,17 @@ class Shunya:
         # A cough can pass the energy gate and produce a confident Whisper hallucination.
         if not len(audio) or get_vad_model()(np.pad(audio, (0, -len(audio) % 512))).max() < 0.5:
             return ""
-        if self.cloud and not draft:
-            return asyncio.run(groq_final(self.cloud, pcm))
         # Exclude the detector's trailing silence from Whisper language detection.
         voiced = np.flatnonzero(np.abs(audio) > 0.005)
         if len(voiced):
             audio = audio[:voiced[-1] + 800]
-        segments, _ = self.model.transcribe(audio, beam_size=1, vad_filter=False,
-                                            condition_on_previous_text=False, temperature=0,
-                                            max_new_tokens=20 if draft else None)
-        return "".join(s.text for s in segments if s.no_speech_prob < 0.6).strip()
+        try:
+            segments, _ = self.model.transcribe(audio, beam_size=1, vad_filter=False,
+                                                condition_on_previous_text=False, temperature=0,
+                                                max_new_tokens=20 if draft else None)
+            return "".join(s.text for s in segments if s.no_speech_prob < 0.6).strip()
+        finally:
+            self.model.previous = self.model.encoded = None
 
 
 # Display only. Keep the original words for commands and approvals.
@@ -128,14 +151,15 @@ class LiveDecoder:
     def start(self, timestamp):
         self.reset()
         self.generation += 1
-        self.next_preview = timestamp + 0.25
+        # A CPU draft can delay the final command by a full inference pass.
+        self.next_preview = float("inf") if getattr(self.recognizer, "device", None) == "cpu" else timestamp + 0.25
 
     def submit(self, event, rate, quiet):
         final = event.kind == "end"
         if not final and (self.pending or event.t < self.next_preview):
             return
         self.reset()
-        self.deadline = monotonic() + 10
+        self.deadline = monotonic() + (45 if getattr(self.recognizer, "device", None) == "cpu" else 10)
         self.final = final
         self.quiet = quiet
         self.next_preview = event.t + 0.5

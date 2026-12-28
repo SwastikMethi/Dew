@@ -70,11 +70,35 @@ fn forward(e: Option<UserEvent>) {
     }
 }
 
+// Only physical input on the current Ripple window can arm its review controls.
+static REVIEW: Mutex<Option<(isize, Option<(Instant, bool)>)>> = Mutex::new(None);
+
+pub(super) fn review(hwnd: Option<isize>) {
+    if let Ok(mut slot) = REVIEW.lock() { *slot = hwnd.map(|h| (h, None)); }
+}
+
+pub(super) fn physical_review(keyboard: bool) -> bool {
+    REVIEW.lock().ok().and_then(|mut r| r.as_mut()?.1.take())
+        .is_some_and(|(time, key)| key == keyboard && time.elapsed() < Duration::from_secs(2))
+}
+
+fn review_input(window: isize, physical: bool, activate: bool, keyboard: bool) -> bool {
+    let Ok(mut slot) = REVIEW.lock() else { return false };
+    let Some((bar, gesture)) = slot.as_mut() else { return false };
+    let inside = physical && window == *bar;
+    *gesture = (inside && activate).then(|| (Instant::now(), keyboard));
+    inside
+}
+
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        if wparam.0 as u32 != hooks::WM_KEYDOWN || !matches!(k.vkCode, 9 | 13 | 32)
+            || !review_input(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize,
+                k.flags.0 & 0x12 == 0 && k.dwExtraInfo != crate::keys::EXTRA_INFO, k.vkCode != 9, true) {
+            forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        }
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -87,7 +111,12 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         if wparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE && m.dwExtraInfo != crate::keys::EXTRA_INFO {
             super::doodle::takeover();
         }
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+        if wparam.0 as u32 != hooks::WM_LBUTTONDOWN ||
+            !review_input(unsafe { GetAncestor(WindowFromPoint(m.pt), GA_ROOT) }.0 as isize,
+                m.flags & 3 == 0 && m.dwExtraInfo != crate::keys::EXTRA_INFO, true, false) {
+            forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        }
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -178,4 +207,20 @@ impl Drop for Monitor {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+#[test]
+fn only_fresh_physical_review_input_counts_once() {
+    review(Some(12));
+    assert!(!review_input(13, true, true, false));
+    assert!(!review_input(12, false, true, false));
+    assert!(!physical_review(false));
+    for key in [true, false] {
+        assert!(review_input(12, true, true, key));
+        assert!(physical_review(key));
+        assert!(!physical_review(key));
+    }
+    assert!(review_input(12, true, true, true));
+    review(None);
+    assert!(!physical_review(true));
 }

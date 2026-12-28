@@ -477,6 +477,45 @@ class MemoryTransport(chatgpt.Transport):
         await self.from_codex.put(None)
 
 
+@pytest.mark.parametrize("trusted", [True, False])
+def test_windows_browser_login_uses_matching_codex_notification(monkeypatch, trusted):
+    from freefall import windows_models
+
+    opened = []
+    monkeypatch.setattr(windows_models.os, "startfile", opened.append, raising=False)
+    url = "https://auth.openai.com/login" if trusted else "https://auth.openai.com.example.invalid/"
+
+    async def run():
+        t = MemoryTransport()
+        client = chatgpt.CodexClient(t)
+        client._reader = asyncio.create_task(client._read_loop())
+        try:
+            task = asyncio.create_task(windows_models.sign_in(client))
+            start = await t.to_codex.get()
+            assert start["method"] == "account/login/start"
+            await t.from_codex.put({"id": start["id"], "result": {"loginId": "a", "authUrl": url}})
+            if trusted:
+                for login in ("unrelated", "a"):
+                    params = {"loginId": login, "success": login == "a"}
+                    await t.from_codex.put({"method": "account/login/completed", "params": params})
+                read = await t.to_codex.get()
+                assert read["method"] == "account/read"
+                await t.from_codex.put({"id": read["id"], "result": {"account": {"type": "chatgpt"}}})
+                await task
+                assert opened == [url] and client.account["type"] == "chatgpt"
+            else:
+                cancel = await t.to_codex.get()
+                assert cancel["method"] == "account/login/cancel"
+                await t.from_codex.put({"id": cancel["id"], "result": {}})
+                with pytest.raises(ValueError):
+                    await task
+                assert not opened
+        finally:
+            await client.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
 async def fake_codex(t: MemoryTransport, on_turn):
     while True:
         msg = await t.to_codex.get()

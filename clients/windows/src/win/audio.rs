@@ -79,28 +79,51 @@ pub(super) fn preferred() -> &'static str {
     local_choice(preference().and_then(|p| std::fs::read_to_string(p).ok()).as_deref())
 }
 
+fn managed(model: &str) -> Option<std::path::PathBuf> {
+    if !matches!(model, "turbo" | "shunya" | "libra" | "libra-cuda") { return None; }
+    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Dew/speech").join(model);
+    path.join("ready").is_file().then_some(path)
+}
+
+pub(super) fn cool_down() {
+    if let Ok(mut slot) = BAR_STT.try_lock()
+        && let Some(state) = slot.as_mut()
+        && !state.busy
+        && let Some(worker) = state.worker.take()
+    {
+        std::thread::spawn(move || drop(worker));
+    }
+}
+
+pub(super) fn unload() {
+    let old = BAR_STT.lock().unwrap().take();
+    if old.is_some() { std::thread::spawn(move || drop(old)); }
+}
+
+pub(super) fn available(model:&str)->bool {
+    std::env::current_exe().ok().is_some_and(|exe| {
+        let Some(root) = exe.parent().and_then(|p| p.parent()) else { return false };
+        let user = managed(model);
+        let root = user.as_deref().unwrap_or(root);
+        let dir = root.join("stt-trial").join(format!("{model}-ct"));
+        matches!(model, "turbo" | "shunya") && ["config.json", "model.bin", "tokenizer.json"]
+            .iter().all(|name| dir.join(name).is_file())
+    })
+}
+
 pub(super) fn switch(model: &'static str) -> (Option<&'static str>, &'static str) {
     let mut slot = BAR_STT.lock().unwrap();
     let state = slot.get_or_insert(LocalSpeech { model, worker: None, busy: false });
     let old = state.worker.as_ref().map(|_| state.model);
     if state.busy { return (Some(state.model), "Mic busy"); }
     if old == Some(model) { return (old, "Ready"); }
-    let available = std::env::current_exe().ok().is_some_and(|exe| {
-        let Some(root) = exe.parent().and_then(|p| p.parent()) else { return false };
-        let dir = root.join("stt-trial").join(format!("{model}-ct"));
-        matches!(model, "turbo" | "shunya") && ["config.json", "model.bin", "tokenizer.json"]
-            .iter().all(|name| dir.join(name).is_file())
-    });
-    if !available { return (old, "Model missing"); }
+    if !available(model) { return (old, "Model missing"); }
     state.worker = None; // Drop kills and waits before another CUDA context can start.
     match ParakeetWorker::launch(Some(model)) {
         Ok(worker) => {
             state.worker = Some(worker);
             state.model = model;
-            let saved = preference().is_some_and(|path| {
-                std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, model)).is_ok()
-            });
-            (Some(model), if !saved { "Ready, unsaved" } else if model == "turbo" { "Turbo ready" } else { "Shunya ready" })
+            (Some(model), if model == "turbo" { "Turbo ready" } else { "Shunya ready" })
         }
         Err(_) => {
             state.worker = old.and_then(|name| ParakeetWorker::launch(Some(name)).ok());
@@ -130,8 +153,7 @@ pub struct ParakeetWorker {
 
 fn speech_error(value: &serde_json::Value) -> String {
     match value["error"].as_str() {
-        Some(msg @ ("Set GROQ_API_KEY" | "Groq timed out" | "Groq quota exceeded" |
-            "Groq transcription failed" | "Speech trial unavailable" | "Speech recognition timed out")) => msg.into(),
+        Some(msg @ ("Speech trial unavailable" | "Speech recognition timed out")) => msg.into(),
         _ => "Local speech recognition failed".into(),
     }
 }
@@ -168,6 +190,8 @@ impl ParakeetWorker {
             .and_then(|p| p.parent())
             .ok_or("Portable directory not found")?;
         let python = crate::brain::bundled_python(&exe).ok_or("Bundled Python not found")?;
+        let user = choice.and_then(managed);
+        let root = user.as_deref().unwrap_or(root);
         let runtime = root.join("voice-runtime");
         let model = root.join("voice-models").join("parakeet-v3");
         if !runtime.is_dir() || (choice.is_none() && !model.is_dir()) {
@@ -175,11 +199,13 @@ impl ParakeetWorker {
         }
         let bootstrap = "import os,sys;sys.path.insert(0,os.environ['FREEFALL_PARAKEET_RUNTIME']);from freefall.audio.windows_parakeet import main;main()";
         let mut command = Command::new(python);
+        command.env_remove("TERRA_LOCAL_STT").env_remove("TERRA_SHARED_STT");
         if let Some(name) = choice {
             command.env("TERRA_LOCAL_STT", name).env("TERRA_SHARED_STT", "1");
         }
         let mut child = command
-            .args(["-I", "-u", "-c", bootstrap])
+            .args(["-I", "-B", "-u", "-c", bootstrap])
+            .env("HF_HUB_OFFLINE", "1")
             .env("FREEFALL_PARAKEET_RUNTIME", runtime)
             .env("FREEFALL_PARAKEET_MODEL", model)
             .creation_flags(0x08000000)
@@ -375,30 +401,143 @@ fn listen(script: &str) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_string())
 }
 
-/// Keeps one model loaded on the speech thread, with SAPI recovery before playback.
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum VoiceDevice {
+    #[default]
+    Automatic,
+    Cpu,
+    Gpu,
+}
+
+impl VoiceDevice {
+    pub(super) fn from_setting(value: &serde_json::Value) -> Self {
+        match value.as_u64() {
+            Some(1) => Self::Cpu,
+            Some(2) => Self::Gpu,
+            _ => Self::Automatic,
+        }
+    }
+
+    fn wants_gpu(self, installed: bool) -> bool {
+        self == Self::Gpu || (self == Self::Automatic && installed)
+    }
+}
+
+/// Owns the speech worker for the lifetime of the enabled bar.
 pub(super) struct BarVoice {
     engine: Option<(std::process::Child, mpsc::Receiver<String>)>,
     turn: u64,
-    cloud: bool,
+    status: &'static str,
+    started: Instant,
+    cuda: bool,
+    device: VoiceDevice,
+    gpu_failed: bool,
+    fallback_notice: bool,
 }
 
 impl BarVoice {
-    pub(super) fn new(cloud: bool) -> Self {
-        Self { cloud, turn: 0, engine: Self::start(cloud) }
+    pub(super) fn new() -> Self {
+        Self {
+            turn: 0, engine: None, status: "Unloaded", started: Instant::now(), cuda: false,
+            device: VoiceDevice::default(), gpu_failed: false, fallback_notice: false,
+        }
     }
 
-    fn start(cloud: bool) -> Option<(std::process::Child, mpsc::Receiver<String>)> {
+    pub(super) fn status(&self) -> &'static str { self.status }
+
+    pub(super) fn gpu_failed(&self) -> bool { self.gpu_failed }
+
+    pub(super) fn take_fallback_notice(&mut self) -> Option<&'static str> {
+        let message = match self.status {
+            "Ready · CPU" => "Libra GPU unavailable. Dew is using CPU.",
+            "Error" => "Libra could not load on GPU or CPU. Text replies are available.",
+            _ => return None,
+        };
+        std::mem::take(&mut self.fallback_notice).then_some(message)
+    }
+
+    pub(super) fn set_device(&mut self, device: VoiceDevice) {
+        if self.device != device {
+            self.device = device;
+            self.reset();
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.stop();
+        self.gpu_failed = false;
+        self.fallback_notice = false;
+    }
+
+    fn ready_status(event: &str) -> Option<&'static str> {
+        match event {
+            "WARM cuda" => Some("Ready · GPU"),
+            "WARM onnx" => Some("Ready · CPU"),
+            _ => None,
+        }
+    }
+
+    fn warm(&mut self, cuda: bool) {
+        self.stop();
+        self.started = Instant::now();
+        self.cuda = cuda;
+        self.engine = Self::start(cuda);
+        if self.engine.is_none() && cuda {
+            self.fallback();
+        } else {
+            self.status = match (self.engine.is_some(), cuda) {
+                (true, true) => "Loading · GPU",
+                (true, false) => "Loading · CPU",
+                (false, _) => "Error",
+            };
+        }
+    }
+
+    fn start_preferred(&mut self) {
+        self.warm(!self.gpu_failed && self.device.wants_gpu(managed("libra-cuda").is_some()));
+    }
+
+    fn fallback(&mut self) {
+        self.gpu_failed = true;
+        self.fallback_notice = true;
+        self.warm(false);
+    }
+
+    pub(super) fn update(&mut self, enabled: bool) {
+        if !enabled {
+            self.stop();
+        } else if self.status == "Unloaded" {
+            if managed("libra").is_some() {
+                self.start_preferred();
+            }
+        } else if let Some((_, events)) = &self.engine {
+            match events.try_recv() {
+                Ok(event) if Self::ready_status(&event).is_some() => {
+                    self.status = Self::ready_status(&event).unwrap();
+                }
+                Err(mpsc::TryRecvError::Empty)
+                    if self.status.starts_with("Ready") || self.started.elapsed() < Duration::from_secs(90) => {}
+                _ if self.cuda => self.fallback(),
+                _ => { self.stop(); self.status = "Error"; }
+            }
+        }
+    }
+
+    fn start(cuda: bool) -> Option<(std::process::Child, mpsc::Receiver<String>)> {
         let exe = std::env::current_exe().ok()?;
         let root = exe.parent()?.parent()?;
-        let runtime = root.join("libra-runtime");
+        let user = managed(if cuda { "libra-cuda" } else { "libra" });
+        if cuda && user.is_none() { return None; }
+        let root = user.as_deref().unwrap_or(root);
+        let runtime = root.join(if user.is_some() { "voice-runtime" } else { "libra-runtime" });
         let model = root.join("voice-models/libra");
-        let python = runtime.join("Scripts/python.exe");
+        let python = if user.is_some() { crate::brain::bundled_python(&exe)? } else { runtime.join("Scripts/python.exe") };
         if !runtime.is_dir() || !model.is_dir() { return None; }
         let mut child = Command::new(python)
-            .args(["-E", "-P"])
+            .args(["-I"])
+            .env("HF_HUB_OFFLINE", "1")
             .args(["-B", "-u", "-X", "utf8", "-c", include_str!("../../../../src/freefall/audio/windows_tts.py")])
-            .arg(runtime).arg(model).arg(if cloud { "cloud" } else { "local" })
+            .arg(runtime).arg(model).arg("local")
             .creation_flags(0x08000000)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().ok()?;
@@ -414,24 +553,35 @@ impl BarVoice {
 
     // Turn zero only renders a local prefix. Playback still requires a separate approved request.
     pub(super) fn prepare(&mut self, text: &str) {
-        if self.cloud || text.len() > 4000 { return; }
+        if text.len() > 4000 { return; }
         if let Some((child, _)) = &mut self.engine {
             let _ = writeln!(child.stdin.as_mut().expect("piped audio input"), "{}", serde_json::json!([0, text]));
         }
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         if let Some((mut child, _)) = self.engine.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.status = "Unloaded";
     }
 
-    pub(super) fn speak(&mut self, words: &str, ready: mpsc::Sender<Instant>, fallback: impl Fn(), cancelled: impl Fn() -> bool) -> Result<(), String> {
+    pub(super) fn speak(&mut self, words: &str, ready: mpsc::Sender<Instant>, cancelled: impl Fn() -> bool) -> Result<(), String> {
         if cancelled() { return Ok(()); }
-        if self.engine.is_none() {
-            self.engine = Self::start(self.cloud);
+        if self.engine.is_none() && self.status == "Unloaded" {
+            self.start_preferred();
         }
+        let result = self.speak_once(words, ready.clone(), &cancelled);
+        if self.cuda && result.as_ref().err().is_some_and(|error| error == "Voice unavailable. Check the Libra installation.") && !cancelled() {
+            self.fallback();
+            return self.speak_once(words, ready, cancelled);
+        }
+        result
+    }
+
+    fn speak_once(&mut self, words: &str, ready: mpsc::Sender<Instant>, cancelled: impl Fn() -> bool) -> Result<(), String> {
+        if cancelled() { return Ok(()); }
         let esc = monitor::escapes();
         let started = Instant::now();
         let mut played = false;
@@ -458,10 +608,8 @@ impl BarVoice {
                         return Err("Playback stopped".into());
                     }
                     match events.recv_timeout(Duration::from_millis(25)) {
-                        Ok(state) if state == "WARM" => continue,
-                        Ok(state) if state == "LOCAL" => {
-                            self.cloud = false;
-                            fallback();
+                        Ok(state) if Self::ready_status(&state).is_some() => {
+                            self.status = Self::ready_status(&state).unwrap();
                         }
                         Ok(state) if state == format!("DONE {turn} {seq}") && played => return Ok(()),
                         Ok(state) if state == format!("PLAYING {turn} {seq}") => {
@@ -470,7 +618,8 @@ impl BarVoice {
                             seq += 1;
                         }
                         Ok(state) if state.starts_with("PLAYING") || state.starts_with("DONE") => {
-                            self.stop();
+                            if self.cuda { self.fallback(); }
+                            else { self.stop(); self.status = "Error"; }
                             return Err("Unexpected speech sequence".into());
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -480,7 +629,9 @@ impl BarVoice {
             }
             self.stop();
         }
+        self.status = "Error";
         if played {
+            if self.cuda { self.fallback(); }
             return Err("Local playback ended early".into());
         }
         if interrupted(esc) { return Err("Playback stopped".into()); }
@@ -490,6 +641,29 @@ impl BarVoice {
 
 impl Drop for BarVoice {
     fn drop(&mut self) { self.stop(); }
+}
+
+#[cfg(test)]
+#[test]
+fn libra_device_preference_and_fallback() {
+    use VoiceDevice::{Automatic, Cpu, Gpu};
+    assert!(!VoiceDevice::from_setting(&serde_json::Value::Null).wants_gpu(false));
+    assert!(Automatic.wants_gpu(true));
+    assert!(!Cpu.wants_gpu(true));
+    assert!(Gpu.wants_gpu(false));
+    let mut voice = BarVoice::new();
+    voice.set_device(Gpu);
+    voice.gpu_failed = true;
+    voice.fallback_notice = true;
+    voice.set_device(Gpu);
+    voice.stop();
+    assert!(voice.gpu_failed());
+    assert_eq!(voice.take_fallback_notice(), None);
+    voice.status = BarVoice::ready_status("WARM onnx").unwrap();
+    assert_eq!(voice.take_fallback_notice(), Some("Libra GPU unavailable. Dew is using CPU."));
+    assert_eq!(voice.take_fallback_notice(), None);
+    voice.set_device(Cpu);
+    assert!(!voice.gpu_failed());
 }
 
 pub fn speak(text: &str) -> Result<(), String> {
@@ -529,7 +703,62 @@ mod tests {
     #[test]
     #[ignore = "run beside the installed portable executable with local Parakeet weights"]
     fn parakeet_roundtrip() {
-        let mut worker = ParakeetWorker::start().unwrap();
+        check_clips(ParakeetWorker::start().unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires isolated managed Libra assets and the packaged Python"]
+    fn managed_libra_lifecycle() {
+        fn wait_ready(voice: &mut BarVoice, expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < deadline {
+                voice.update(true);
+                if voice.status() == expected { return; }
+                assert_ne!(voice.status(), "Error");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("Expected {expected}, got {}", voice.status());
+        }
+
+        let mut voice = BarVoice::new();
+        assert_eq!(voice.status(), "Unloaded");
+        for _ in 0..2 {
+            wait_ready(&mut voice, "Ready · GPU");
+            let pid = voice.engine.as_ref().unwrap().0.id();
+            voice.prepare("Opening Chrome now.");
+            let (child, events) = voice.engine.as_mut().unwrap();
+            writeln!(child.stdin.as_mut().unwrap(), "[-1,\"Opening Chrome now.\"]").unwrap();
+            assert!(events.recv_timeout(Duration::from_secs(10)).unwrap().starts_with("PCM "));
+            voice.update(true);
+            assert_eq!(voice.engine.as_ref().unwrap().0.id(), pid);
+            assert_eq!(voice.status(), "Ready · GPU");
+            voice.update(false);
+            assert!(voice.engine.is_none());
+        }
+
+        // Simulate a worker that loses its GPU without modifying its installed files.
+        wait_ready(&mut voice, "Ready · GPU");
+        voice.engine.as_mut().unwrap().0.kill().unwrap();
+        wait_ready(&mut voice, "Ready · CPU");
+        voice.update(false);
+        assert_eq!(voice.status(), "Unloaded");
+    }
+
+    #[test]
+    #[ignore = "requires the packaged Python and both installed speech models"]
+    fn managed_speech_roundtrip() {
+        for model in ["turbo", "shunya"] {
+            assert!(managed(model).is_some());
+            assert_eq!(switch(model).0, Some(model));
+            let worker = ParakeetWorker::start().unwrap();
+            release(worker);
+            cool_down();
+            check_clips(ParakeetWorker::start().unwrap());
+            unload();
+        }
+    }
+
+    fn check_clips(mut worker: ParakeetWorker) {
         for (clip, expected) in [
             ("en_open_type", "open the notes fixture and type hello"),
             ("en_stop", "stop"),

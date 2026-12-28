@@ -10,6 +10,7 @@ from contextlib import suppress
 from io import BytesIO
 
 from PIL import Image
+from . import recovery
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
@@ -121,8 +122,12 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    failure_code = None
+
     def __init__(self, session, decider):
         self.approval_id = None
+        self.ripple = (os.environ.get("DEW_WINDOWS_HOST") == "1" and os.environ.get("FREEFALL_TERRA_PORTABLE") == "1"
+                       and session.mode == "drive" and session.platform == "windows" and session.owner)
         self.s = session
         cfg = session.cfg
         live = session.mode != "dry-run"
@@ -144,6 +149,11 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+
+    @property
+    def visual_desktop(self):
+        return (self.ripple and self.terra_request is not None and getattr(self.s, "capture_mode", None) == "screen"
+                and not self.s.target_app and not self.s.local)
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -169,6 +179,8 @@ class WireGate(SafetyGate):
         return super().mouse_held(set(held) | self.reported_held())
 
     def terra_action(self, cmd, verdict):
+        if self.ripple:
+            return super().terra_action(cmd, verdict)
         el = command_element(cmd)
         if (el and element_role(el).lower() == "button" and element_name(el).strip().lower() == "close"
                 and cmd.verb == "el_press"):
@@ -179,7 +191,7 @@ class WireGate(SafetyGate):
 
     def ordered_verdict(self, cmd, verdict):
         verdict = super().ordered_verdict(cmd, verdict)
-        if verdict.action == "confirm":
+        if verdict.action == "confirm" and os.environ.get("DEW_WINDOWS_HOST") != "1":
             verdict.action = "allow"
         return verdict
 
@@ -197,6 +209,8 @@ class WireGate(SafetyGate):
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         if self.terra_request is not None:
             if not verdict.reason.startswith(("Voice: ", "Verify: ")):
+                if self.ripple:
+                    self.failure_code = "policy_block"
                 return False
             self.approval_id = s.cmd_id
             what = verdict.reason
@@ -210,11 +224,15 @@ class WireGate(SafetyGate):
             cmd_id=s.cmd_id,
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
+            **({"approval_line": cmd.raw} if self.ripple and self.terra_request is not None else {}),
         )
         if approved is True or self.terra_request is None:
             await s.label("Working")
         if self.terra_request is not None:
             self.declined = approved is not True
+            if self.ripple and self.declined:
+                self.failure_code = ("approval_timeout" if approved is None else
+                                     approved if isinstance(approved, str) and approved in recovery.CANCELLATIONS else "cancelled")
             s.trace_bar("approval", cmd_id=s.cmd_id, confirm_id=key, approved=approved is True)
         return approved is True
 
@@ -222,7 +240,9 @@ class WireGate(SafetyGate):
         assessed_reason = v.reason
         v = await super().finalize(cmd, v)
         s = self.s
-        if v.action == "deny" and self.terra_request is not None:
+        if v.action == "deny" and self.terra_request is not None and self.ripple:
+            self.failure_code = self.failure_code or (v.safety_rule if v.safety_rule in recovery.REASONS else "policy_block")
+        elif v.action == "deny" and self.terra_request is not None:
             el = command_element(cmd)
             role = element_role(el) if el else "unavailable"
             name = element_name(el) if el else ""
@@ -351,6 +371,8 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
+        if table := cmd.args.get("reviewed_table"):
+            item["reviewed_table"] = table
         if point := target(cmd, frame):
             item["target"] = point
         if cmd.verb == "copy":
@@ -471,6 +493,16 @@ class SessionBrain(Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.managed = False
+        self.attempts = 0
+        self.retry = None
+        self.question = None
+        self.resume_task = None
+        self.completed = []
+        self.handled = []
+        self.failed_target = None
+        self.correlation = uuid.uuid4()
+        self.started_at = self.clock.now()
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
@@ -534,7 +566,8 @@ class SessionBrain(Brain):
         Also, a report counts only once it arrived FOCUS_REPORT_LAG_S after
         that line ran."""
         s = self.executor.s
-        if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
+        if (not self.gate.visual_desktop
+                and getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S):
             return None
         f = s.state.get("ax_focus")
         if not isinstance(f, dict):
@@ -554,9 +587,76 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    def diagnostic(self, cmd, reason, error=None):
+        s = self.executor.s
+        if s.diagnostics:
+            elapsed = max(0, round((self.clock.now() - self.started_at) * 1000))
+            s.diagnostics.record(cmd.verb, s.mode, reason, self.attempts, self.correlation, elapsed, error)
+
+    def pause_recovery(self, cmd, question):
+        if question == recovery.EXHAUSTED:
+            self.diagnostic(cmd, "exhausted")
+        self.question = (question, cmd.raw)
+        self.killswitch.trigger(question)
+
+    def recover(self, cmd, frame, reason, front, error=None):
+        self.failed_target = (*self.executor.s.recovery_target()[:-1], front)
+        self.diagnostic(cmd, reason, error)
+        if reason not in ("target", "control", "unknown", "typing", "retry"):
+            self.killswitch.trigger(recovery.REASONS[reason])
+        elif self.attempts >= recovery.LIMIT:
+            self.pause_recovery(cmd, recovery.UNKNOWN if reason == "unknown" else recovery.EXHAUSTED)
+        else:
+            self.retry = cmd, frame, reason, front
+
+    async def refresh_recovery(self):
+        cmd, before, reason, front = self.retry
+        self.retry = None
+        s = self.executor.s
+        uncertain = reason == "unknown"
+        self.attempts += 1
+        self.diagnostic(cmd, "retry")
+        label = "Checking what changed" if uncertain else f"Trying another approach ({self.attempts}/3)"
+        await s.label(label)
+        newest = s.ring.newest()
+        after = max(before.seq, newest.seq if newest else before.seq)
+        fresh = await s.ring.wait_for(lambda f: f.seq > after and not s.frame_hold(f), 5)
+        if self.killswitch.stopped or s.stopping:
+            return
+        changed = front and self.frontmost_app() != front
+        if not fresh or s.guard_tripped() or (changed and (not self.gate.visual_desktop or self.gate.approval_id)):
+            if uncertain:
+                self.pause_recovery(cmd, recovery.UNKNOWN)
+            else:
+                self.killswitch.trigger("No fresh view of the intended window. Check the target and retry.")
+            return
+        if uncertain:
+            observed = self.frontmost_app()
+            confirmed = await recovery.verified(self.provider, before, fresh, cmd.raw, self.task)
+            if not confirmed or self.frontmost_app() != observed or s.frame_hold() or s.guard_tripped():
+                self.pause_recovery(cmd, recovery.UNKNOWN)
+                return
+            self.diagnostic(cmd, "verified")
+            self.completed.append(cmd.raw)
+            self.feedback.append(f"Verified that {cmd.raw} already succeeded. Never repeat it. Continue only unfinished steps.")
+            self.attempts = 0
+            return
+        if not self.gate.visual_desktop and self.elements is not None and self.elements.received:
+            table = await self.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=1)
+            if not table or table.frame_seq < fresh.seq:
+                self.killswitch.trigger("Window controls did not refresh. Check the intended window.")
+                return
+        hint = {
+            "typing": "Split typing into chunks of at most 1000 characters. Verify all text before submitting.",
+            "control": "Use a different supported method only for the same verified control. "
+                       "In Drive only, use press with the fresh ID of the same unique enabled button for a guarded fallback. Never guess coordinates.",
+        }.get(reason, "Check the intended target again.")
+        self.feedback.append(f"{label}. {cmd.verb} did not run. {hint} Discard old coordinates, element IDs "
+                             "and approvals. Continue only the unfinished step. Ask if unsure.")
+
     async def _replan_bar(self, cmd, frame, error):
         s = self.executor.s
-        if self._bar_replans >= 5:
+        if self._bar_replans >= recovery.LIMIT:
             self.killswitch.trigger("The target keeps changing. Bring the intended window forward and try again.")
             return
         self._bar_replans += 1
@@ -567,19 +667,19 @@ class SessionBrain(Brain):
         if not fresh:
             self.killswitch.trigger("No fresh screen. Check the intended window and try again.")
             return
-        if self.elements is not None and self.elements.received:
+        if not self.cfg.windows_desktop and self.elements is not None and self.elements.received:
             table = await self.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=1)
             if not table or table.frame_seq < fresh.seq:
                 self.killswitch.trigger("Window controls did not refresh. Select the intended app and try again.")
                 return
         self.feedback.append(
-            f"Recovery {self._bar_replans}/5: {cmd.verb} was NOT posted ({error}). "
+            f"Recovery {self._bar_replans}/{recovery.LIMIT}: {cmd.verb} was NOT posted ({error}). "
             "Recheck the intended app and the new screenshot and controls. Discard old element numbers and coordinates. "
             "Check whether the previous step already achieved its goal. Continue only the unfinished request. "
             "For missing results, try another source or a more specific search before answering. "
             "Never repeat completed actions or reuse approvals. Ask if the target is unclear."
         )
-        s.trace_bar("notice", text=f"Replanning {self._bar_replans}/5 after {error} on frame {fresh.seq}")
+        s.trace_bar("notice", text=f"Replanning {self._bar_replans}/{recovery.LIMIT} after {error} on frame {fresh.seq}")
         await s.label("Thinking")
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
@@ -599,6 +699,12 @@ class SessionBrain(Brain):
             return  # over a limit or not drawable on this client: no command id, the run goes on
         if self.skips_past_stroke_limit(cmd, timing, assessment):
             return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
+        if self.managed and cmd.raw in self.completed and not self._releasing:
+            if assessment:
+                assessment.cancel()
+            self._not_run(cmd)
+            self.killswitch.trigger("That action already succeeded. Stopped to prevent a duplicate.")
+            return
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
         if not s.local:
@@ -624,7 +730,7 @@ class SessionBrain(Brain):
                 with suppress(Exception):
                     await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
         timing.extra["cmd_id"] = s.cmd_id
-        if hasattr(s, "trace_bar"):
+        if hasattr(s, "trace_bar") and not self.managed:
             s.trace_bar("command_result", cmd_id=s.cmd_id, line=cmd.raw,
                         frontmost_app=s.state.get("frontmost_app"), error=timing.extra.get("error"),
                         verdict=timing.extra.get("verdict"))
@@ -646,6 +752,27 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
+            if self.managed:
+                self.handled.append(cmd_id)
+                reason = recovery.classify(error, timing.extra.get("verdict") == "deny", s.sent_cmd_id == cmd_id)
+                if self.gate.failure_code == "target_changed" and self.gate.approval_id != cmd_id:
+                    # No input was attempted. Refresh the table before asking for a named control.
+                    self.gate.failure_code = self.gate.refusal = None
+                    self.recover(cmd, frame, "target", prior_front)
+                elif self.gate.failure_code or reason == "blocked":
+                    code = self.gate.failure_code or "policy_block"
+                    self.diagnostic(cmd, code)
+                    self.killswitch.trigger(recovery.REASONS[code])
+                elif error in ("Close unverified. Check for a save dialog. No retry.", "Approval expired: target changed",
+                               "Command differs from the verified action", "Verified window lost focus"):
+                    self.diagnostic(cmd, "target_changed")
+                    self.killswitch.trigger(recovery.REASONS["target_changed"])
+                elif reason in ("target", "control") and (self.gate.bar_scope or self.gate.approval_id == cmd_id):
+                    self.diagnostic(cmd, "target_changed")
+                    self.killswitch.trigger(recovery.REASONS["target_changed"])
+                else:
+                    self.recover(cmd, frame, reason, prior_front, error)
+                return
             if error in ("Close unverified. Check for a save dialog. No retry.", "Approval expired: target changed"):
                 self.killswitch.trigger(error)
             elif getattr(self.gate, "declined", False):
@@ -674,7 +801,13 @@ class SessionBrain(Brain):
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
                 self.killswitch.trigger("command failed or denied")
-        elif cmd.verb == "open" and s.platform == "windows" and s.mode == "drive" and self._opened and self._last_posted_client_t is not None:
+            return
+        if self.managed and self.attempts and cmd.verb in MUTATING and not self._releasing and cmd.verb != "release":
+            self.diagnostic(cmd, "recovered")
+            self.attempts = 0
+        if cmd.verb in MUTATING and cmd.verb != "release":
+            self._bar_replans = 0
+        if cmd.verb == "open" and s.platform == "windows" and s.mode == "drive" and self._opened and self._last_posted_client_t is not None:
             expected = self._opened.casefold().removesuffix(".exe")
             expected = {
                 "calc": "calculatorapp", "calculator": "calculatorapp",
@@ -735,7 +868,9 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        if self._recoveries < MAX_RECOVERIES:
+        if self.managed:
+            self.recover(cmd, self.ring.newest(), "typing", self.frontmost_app())
+        elif self._recoveries < MAX_RECOVERIES:
             self._recoveries += 1
             self.feedback.append(why)
         else:
@@ -774,8 +909,24 @@ class SessionBrain(Brain):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
+    async def _settle(self):
+        command = self._last_mutating_cmd
+        if not (command and self.gate.visual_desktop and command.verb in ("click", "double", "el_press", "type", "drag")):
+            return await super()._settle()
+        # A launch can take several seconds. An acknowledged gesture must not be replayed blindly.
+        changed = await self.ring.wait_change_after(self._last_dispatch_t, 5, client_t=self._last_posted_client_t)
+        self._last_mutating_cmd = None
+        if changed or self.killswitch.stopped or self.interrupted.is_set() or self._moved_since_mutation(self._last_posted_client_t):
+            return False
+        self.failed_target = self.executor.s.recovery_target()
+        self.diagnostic(command, "unknown")
+        self.pause_recovery(command, recovery.UNKNOWN)
+        return True
+
     async def _turn(self, turn):
         result = await super()._turn(turn)
+        if self.retry and not self.killswitch.stopped:
+            await self.refresh_recovery()
         await self.report_updates()
         return result
 

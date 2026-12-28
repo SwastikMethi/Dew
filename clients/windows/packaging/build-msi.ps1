@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build the Freefall MSI for Windows x64: the client and the bundled brain.
+  Build the Dew MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
   1. cargo build --locked --release of freefall-windows.
@@ -15,7 +15,7 @@
      (--require-hashes --no-deps, wheels only, PyPI only, no pip config), then
      the brain built offline from this checkout, by a host Python of the same
      minor version (the embeddable one has no pip).
-  4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-x64.msi.
+  4. WiX Toolset 5 (pinned) builds out\Dew-<version>-x64.msi.
 
   It builds a file. It does not sign, upload or publish anything. It prints
   the shipped executables, DLLs and .pyd files that are not signed (the
@@ -33,8 +33,9 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.3.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $Version = "0.3.12",
+  [string] $WixVersion = "5.0.2",
+  [switch] $AllowUnconfigured
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,29 +50,67 @@ if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -F
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
 Write-Host "1/4 client (release)"
-# No build-machine paths in the binary: panic locations name the checkout
-# and the cargo registry (which holds the user name); map both to neutral names.
-# The C runtime is linked in (crt-static): a clean Windows has no Visual C++
-# runtime, and the v0.2.0 client, which needed VCRUNTIME140.dll, could not
-# start there. The CI runners have it installed, so only the import check
-# below catches that.
-$CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-$PreviousRustFlags = $env:RUSTFLAGS
+$previous = @($env:DEW_PUBLIC_PROJECT, $env:DEW_PUBLIC_KEY, $env:RUSTFLAGS)
 try {
+  if (!$env:DEW_PUBLIC_PROJECT -and !$env:DEW_PUBLIC_KEY) {
+    $env:DEW_PUBLIC_PROJECT = $env:DEW_SUPABASE_URL
+    $env:DEW_PUBLIC_KEY = $env:DEW_SUPABASE_PUBLISHABLE_KEY
+    $config = Join-Path (Split-Path $Root) ".env"
+    if (!$env:DEW_PUBLIC_PROJECT -and !$env:DEW_PUBLIC_KEY -and (Test-Path -LiteralPath $config)) {
+      foreach ($line in Get-Content -LiteralPath $config) {
+        $setting = [regex]::Match($line, '^\s*DEW_SUPABASE_(URL|PUBLISHABLE_KEY)\s*=\s*(.+)$')
+        if ($setting.Success) {
+          $value = $setting.Groups[2].Value.Trim().Trim('"', "'")
+          if ($setting.Groups[1].Value -eq 'URL') { $env:DEW_PUBLIC_PROJECT = $value }
+          else { $env:DEW_PUBLIC_KEY = $value }
+        }
+      }
+    }
+  }
+  if (!$AllowUnconfigured -and (!$env:DEW_PUBLIC_PROJECT -or !$env:DEW_PUBLIC_KEY)) {
+    throw "Set DEW_PUBLIC_PROJECT and DEW_PUBLIC_KEY before packaging Dew."
+  }
+  if ($env:DEW_PUBLIC_PROJECT) { $env:DEW_PUBLIC_PROJECT = $env:DEW_PUBLIC_PROJECT.TrimEnd('/') }
+  $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
-  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin dew
+  if ($LASTEXITCODE) { throw "cargo build failed" }
+  $bin = Join-Path $Stage "bin"
+  $exe = Join-Path $bin "freefall-windows.exe"
+  Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+  $gui = Join-Path $bin "Dew.exe"
+  Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\dew.exe") -Destination $gui
+  foreach ($launcher in @($exe, $gui)) {
+    $image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($launcher))
+    if (!$AllowUnconfigured -and (!$image.Contains($env:DEW_PUBLIC_PROJECT) -or !$image.Contains($env:DEW_PUBLIC_KEY))) {
+      throw "Missing public Supabase configuration in release executable."
+    }
+  }
+  $ui = Join-Path $Stage "bin\companion"
+  Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\companion") -Destination $ui -Recurse
+  $source = Join-Path $Root "clients\windows\companion"
+  if (Test-Path -LiteralPath $source) {
+    foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse) {
+      $target = Join-Path $ui $file.FullName.Substring($source.Length + 1)
+      if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+        throw "Stale companion asset: $target"
+      }
+    }
+  }
 } finally {
-  $env:RUSTFLAGS = $PreviousRustFlags
+  $env:DEW_PUBLIC_PROJECT, $env:DEW_PUBLIC_KEY, $env:RUSTFLAGS = $previous
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\Dew.exe")
+if ($LASTEXITCODE -ne 0) { throw "the desktop launcher needs a Visual C++ runtime DLL (see above)" }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $Archive = Join-Path $Out "python-embed.zip"
-Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+if (!(Test-Path -LiteralPath $Archive) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash -ne $PythonSha256.ToUpperInvariant()) {
+  Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+}
 $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
 if ($Actual -ne $PythonSha256.ToUpperInvariant()) { throw "Python archive SHA-256 is $Actual, expected $PythonSha256" }
 $PyDir = Join-Path $Stage "brain\python"
@@ -105,6 +144,7 @@ $PsfThumbprints = @(
 # Get-AuthenticodeSignature reported the system catalog's "Microsoft Windows"
 # signature for vcruntime140_1.dll instead. Either one is accepted.
 $MsSigners = @{
+  "667BBA1E1F478221AA65DE4F75187A751B03A453" = "Microsoft Windows"  # Windows Production PCA 2026 catalog
   "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
 }
@@ -292,7 +332,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
-$Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$Msi = Join-Path $Out "Dew-$Version-x64.msi"
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
@@ -302,13 +342,14 @@ try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
   & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
+    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -d "DewIcon=$(Join-Path $Root 'clients\windows\terra\dew.ico')" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {
   Pop-Location
 }
 
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Msi).Hash
+Set-Content -LiteralPath "$Msi.sha256" -Encoding ascii -Value "$Hash  $(Split-Path -Leaf $Msi)"
 Write-Host "built $Msi"
 Write-Host "sha256 $Hash"
 Write-Host "Not signed and not published. Install for a test with: msiexec /i `"$Msi`""

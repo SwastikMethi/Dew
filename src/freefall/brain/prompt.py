@@ -299,11 +299,15 @@ Keep command syntax in English. Never translate text intended for an app unless 
         prompt += """
 Windows desktop Drive:
 - Cursor first. Inspect the fresh screenshot, including the taskbar and desktop outside the element list.
-  If already focused, keep the app open. Otherwise click a matching taskbar icon once (click X Y)
+  If already focused, keep the app open. Otherwise click a matching taskbar icon once at its center (click X Y)
   or double-click a visible desktop shortcut (double X Y). Never guess coordinates.
   Only if neither is visible, click Start, verify search is ready, type the app name and click the verified result.
   Never use a shell or Run dialog. If multiple windows match, inspect thumbnails and ask if ambiguous.
 - End the turn after switching. Verify the requested foreground window on a fresh screenshot before typing.
+  The screenshot is primary. Missing controls are normal. Use coordinates for clear routine targets.
+  End the turn after each gesture, text entry or shortcut and inspect the next screenshot for its effect.
+  Wait for slow launches and previews. Never repeat a launch or text while its result is uncertain.
+  Type only with visible focus in the intended ordinary field. Never type into a possible protected field.
   Use a keyboard shortcut only when known to work for that app and context.
 - In Explorer use ctrl+l for a folder path, alt+left to go back. In browsers ctrl+t opens a tab,
   ctrl+l selects the address, ctrl+tab switches. Use ctrl+a to select, ctrl+z to undo, ctrl+s to save.
@@ -329,6 +333,9 @@ Windows desktop Drive:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    if windows_desktop and terra_bar and platform == "windows" and app_client:
+        el = "".join(line for line in el.splitlines(keepends=True)
+                     if not line.startswith(("- Prefer these over coordinates", "- Use coordinates only")))
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 
