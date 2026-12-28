@@ -426,9 +426,103 @@ def test_desktop_drive_cursor_priority():
     assert text.index("taskbar icon once") < text.index("double-click a visible desktop") < text.index("click Start")
     assert "Press win to open Start" not in text and "Use app menus by keyboard" not in text
     assert "Verify the requested foreground" in text and "multiple windows" in text
+    visual = prompt.system_prompt(platform="windows", windows_desktop=True, app_client=True, terra_bar=True, elements=True)
+    assert "Missing controls are normal" in visual and "Use coordinates only" not in visual
+    assert "Prefer these over coordinates" not in visual and "press #N" in visual
 
 
 def test_terra_language_is_bar_only():
     for bar in (False, True):
         text = prompt.system_prompt(platform="windows", guide=True, terra_bar=bar)
         assert ("natural Hinglish" in text) == bar
+
+@pytest.mark.parametrize("name", ["Search", "Next", "Settings", "Cancel", "Send", "Restart", "Pay"])
+@pytest.mark.parametrize("verb", ["press #1", "click 20 20", "double 20 20"])
+def test_ripple_policy(monkeypatch, name, verb):
+    from unittest.mock import AsyncMock, Mock
+    from freefall.config import Config
+    from freefall.server.dispatch import WireGate
+
+    from brain_host import as_brain_host
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("DEW_WINDOWS_HOST", "1")
+    monkeypatch.setenv("FREEFALL_TERRA_PORTABLE", "1")
+    s = SimpleNamespace(cfg=Config(), mode="drive", platform="windows", owner=True,
+                        held=set(), state={}, typed_line=gate.TypedLine(), cmd_id="c_1",
+                        label=AsyncMock(), request=AsyncMock(return_value=True),
+                        emit=AsyncMock(), trace_bar=Mock())
+    g = WireGate(s, None)
+    g.terra_request = "click " + name
+    el = dict(role="button", title=name, enabled=True)
+    cmd = parse_line(verb, elements={1: el})
+    v = asyncio.run(g.assess(cmd, targets=[el]))
+    result = asyncio.run(g.finalize(cmd, v))
+    denied = name in ("Pay", "Restart") or (name == "Send" and verb.startswith("double"))
+    assert result.action == ("deny" if denied else "allow")
+    assert s.request.await_count == int(name == "Send" and not denied)
+
+@pytest.mark.parametrize("line,field,task,expected", [
+    ("press return", {"role":"field","title":"Address and search bar"}, "search", "allow"),
+    ("press return", {"role":"field","title":"Message"}, "send message", "confirm"),
+    ("press return", {"role":"field","title":"Message"}, "search", "deny"),
+    ("press #1", {"role":"button","title":"Next","dialog":"Submit the form"}, "submit form", "confirm"),
+    ("press #1", {"role":"button","title":"Next","dialog":"Submit the form"}, "next", "deny"),
+    ("press #1", {"role":"button","title":"Next","dialog":"Tutorial"}, "next", "allow"),
+    ("press #1", {"role":"button","title":"Search","protected":True}, "search", "deny"),
+    ("press ctrl+l", {}, "select address", "allow"),
+    ("hold shift", {}, "hold shift", "allow"),
+    ("release shift", {}, "release shift", "allow"),
+    ('type "hello"', {"role":"field","title":"Search"}, "type hello", "allow"),
+    ('type #1 "hello"', {"role":"field","title":"Search"}, "type hello", "allow"),
+    ("drag 5 5 20 20", {"role":"row","title":"Folder"}, "move", "allow"),
+    ("drag 5 5 20 20", {"role":"row","title":"Delete"}, "move", "deny"),
+    ("click 5 5", {}, "search", "allow"),
+    ("click 5 5", {"role":"image"}, "Open Chrome", "allow"),
+    ("click 5 5", {"role":"button","title":"Search","enabled":False}, "search", "deny"),
+    ("click 5 5", {}, "send message", "deny"),
+    ("click 5 5", {}, "pay invoice", "deny"),
+    ("click 5 5", {}, "shut down", "deny"),
+    ("click 5 5", {"role":"button","title":"Send"}, "search", "deny"),
+    ("double 10 20", {}, "open shortcut", "allow"),
+    ("drag 5 5 20 20", {}, "move", "allow"),
+    ("scroll 4 4 0 120", {}, "scroll", "allow"),
+    ('type "Google Chrome"', {}, "Open Chrome", "allow"),
+    ("press return", {}, "search", "allow"),
+    ("press return", {"role":"field","title":"Search"}, "search", "allow"),
+    ("press return", {"role":"field","title":"Search","dialog":"Submit application"}, "search", "deny"),
+    ("press space", {}, "pause video", "allow"),
+    ("press return", {}, "send message", "deny"),
+    ("press alt+tab", {}, "switch windows", "allow"),
+    ("press win+r", {}, "run", "deny"),
+])
+def test_ripple_context(monkeypatch, line, field, task, expected):
+    from brain_host import as_brain_host
+    from freefall.config import Config
+    from freefall.server.dispatch import WireGate
+    from unittest.mock import AsyncMock, Mock
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("DEW_WINDOWS_HOST", "1")
+    monkeypatch.setenv("FREEFALL_TERRA_PORTABLE", "1")
+    s = SimpleNamespace(cfg=Config(), mode="drive", platform="windows", owner=True,
+                        held=set(), state={}, typed_line=gate.TypedLine(), cmd_id="c_1",
+                        label=AsyncMock(), request=AsyncMock(return_value=True),
+                        emit=AsyncMock(), trace_bar=Mock())
+    g = WireGate(s, FakeDecider({"risk": 0}))
+    from freefall.types import Frame
+    s.capture_mode, s.target_app, s.local = "screen", None, False
+    g.terra_request = task
+    cmd = parse_line(line, elements={1: field})
+    screen = Frame(b"", 128, 96, 0)
+    if line == "click 5 5" and not field:
+        assert asyncio.run(g.assess(cmd)).action == "deny"
+        s.capture_mode = "app"
+        assert asyncio.run(g.assess(cmd, screen)).action == "deny"
+        s.capture_mode = "screen"
+    targets = [field] if field else []
+    if line.startswith("drag"):
+        targets.append(dict(role="row", title="Archive"))
+    v = asyncio.run(g.assess(cmd, screen, targets=targets))
+    result = asyncio.run(g.finalize(cmd, v))
+    assert result.action == ("deny" if expected == "deny" else "allow")
+    assert s.request.await_count == int(expected == "confirm")

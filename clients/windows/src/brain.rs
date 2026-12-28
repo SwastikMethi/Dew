@@ -38,6 +38,11 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
 /// `token`: the owner token the brain proves to this client.
 pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
     let mut cmd = Command::new(python);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
     cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
@@ -52,6 +57,7 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // The brain exits when its stdin closes: when this client exits,
         // even if it crashes, so no brain outlives the run.
         .env("FREEFALL_EXIT_WITH_APP", "1")
+        .env_remove("DEW_COMPANION_LOGS")
         .env_remove("DEW_SUPABASE_URL")
         .env_remove("DEW_SUPABASE_PUBLISHABLE_KEY")
         // A brain given an owner token serves only the app holding it.
@@ -227,6 +233,18 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
 
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
+    ensure_configured(url,exe,wait,launcher,false,None)
+}
+
+pub fn planner_spec(p:&serde_json::Value)->(String,String){
+    (format!("{}:{}",p["vendor"].as_str().unwrap(),p["model"].as_str().unwrap()),p["url"].as_str().unwrap_or_default().to_owned())
+}
+
+pub fn ensure_bar(url:&str,exe:&Path,planner:Option<&serde_json::Value>)->Result<Ensured,String>{
+    ensure_configured(url,exe,START_WAIT,if planner.is_some(){None}else{owner::from_env(url)},true,planner)
+}
+
+fn ensure_configured(url:&str,exe:&Path,wait:Duration,launcher:Option<String>,bar:bool,planner:Option<&serde_json::Value>)->Result<Ensured,String>{
     let unverified = || Ensured {
         started: None,
         url: url.to_string(),
@@ -255,7 +273,19 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let mut cmd=command(&python,addr,&token);
+            if bar {
+                cmd.args(["--stt","off"]).env("DEW_WINDOWS_HOST","1").env("FREEFALL_TERRA_PORTABLE","1");
+                if std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() != Ok("1") {
+                    cmd.env("DEW_COMPANION_LOGS", "1");
+                }
+            }
+            if let Some(p)=planner {
+                let (spec,url)=planner_spec(p);
+                cmd.arg("--provider").arg(spec).env("DEW_PLANNER_URL",url)
+                    .env("DEW_PLANNER_KEY",p["key"].as_str().unwrap_or_default());
+            }
+            let started = StartedBrain::start(cmd, addr, wait)?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),

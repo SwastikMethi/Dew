@@ -287,7 +287,9 @@
     "ConfirmReply": {
       "x-events": ["confirm.reply"], "x-direction": "client-to-brain", "x-swift": "ConfirmReply",
       "type": "object", "required": ["confirm_id", "approved"], "additionalProperties": false,
-      "properties": {"confirm_id": {"type": "string"}, "approved": {"type": "boolean"}},
+      "properties": {"confirm_id": {"type": "string"}, "approved": {"type": "boolean"},
+        "reason": {"enum": ["denied", "target_changed", "approval_timeout", "prompt_unavailable", "cancelled"]}},
+      "if": {"required": ["reason"]}, "then": {"properties": {"approved": {"const": false}}},
       "examples": [{"confirm_id": "0004", "approved": false}]
     },
     "ClientState": {
@@ -430,6 +432,7 @@
                    "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "display": {"$ref": "#/$defs/DisplayId"}}},
         "element": {"type": "object", "required": ["table", "n"], "additionalProperties": false,
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
+        "reviewed_table": {"type": "string", "description": "Control table consulted by the gate for a coordinate gesture."},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
@@ -465,6 +468,7 @@
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
         "summary": {"type": "string"},
+        "approval_line": {"type": "string", "description": "Exact command covered by this approval. Enables cancellation reasons."},
         "countdown_s": {"type": "number"}
       },
       "examples": [{"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60}]
@@ -509,6 +513,7 @@
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
+        "handled_commands": {"type": "array", "items": {"type": "string"}, "description": "Failed command IDs already addressed by recovery or an explicit user question on this completed turn."},
         "routine": {"$ref": "#/$defs/RoutinePlan", "description": "A candidate for the user to review and explicitly save, only on successful user tasks."},
         "origin": {"enum": ["user", "model"], "description": "user: typed, spoken or re-activated in the app; model: added by the model, delegated by the Live model or started by an MCP client; re-activation keeps the origin. Memory keeps only user tasks."}
       },

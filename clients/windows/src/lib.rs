@@ -67,8 +67,8 @@ pub fn main() -> i32 {
         return runner::exit_code(win::doodle::run());
     }
     #[cfg(windows)]
-    if args == ["--bar"] {
-        return runner::exit_code(win::bar::run());
+    if args.is_empty() || args == ["--bar"] || args == ["--companion"] || args == ["--background"] {
+        return runner::exit_code(win::bar::run(args.first().map(String::as_str).unwrap_or("--companion")));
     }
     if cfg!(windows) && args == ["--settings"] {
         return runner::exit_code(consent::drive_settings());
@@ -100,7 +100,9 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
 
 fn run_real_frontend(a: &Args, frontend: Option<WindowFrontend>, print: impl FnMut(String)) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
-    let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
+    let ensured = if let Some(ui)=&frontend {
+        brain::ensure_bar(&a.brain,&exe,ui.planner.as_ref())?
+    } else { brain::ensure(&a.brain, &exe, brain::START_WAIT)? };
     let mut started = ensured.started;
     if let Some(b) = &started {
         for note in b.notes() {
@@ -137,6 +139,7 @@ fn run_real_frontend(a: &Args, frontend: Option<WindowFrontend>, print: impl FnM
 }
 
 struct WindowFrontend {
+    planner: Option<serde_json::Value>,
     ask: freefall_client_core::consent::Ask,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     events: Box<dyn FnMut(runner::FrontendEvent)>,
@@ -172,6 +175,7 @@ fn real(
     }
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let expected=frontend.as_ref().and_then(|ui|ui.planner.as_ref()).map(brain::planner_spec);
     let (gate, stop, mut events) = match frontend {
         Some(ui) => (Gate::window(ui.ask), Some(ui.stop), Some(ui.events)),
         None => (Gate::terminal(a.yes), None, None),
@@ -200,7 +204,7 @@ fn real(
         owner_token,
     };
     match &mut events {
-        Some(events) => runner::run_with_frontend(CLIENT_NAME, a, backends, hooks, Some(events.as_mut()), output),
+        Some(events) => runner::run_with_frontend(CLIENT_NAME, a, backends, hooks, Some(events.as_mut()), expected.as_ref().map(|(spec,url)|(spec.as_str(),url.as_str())), output),
         None => runner::run_with_output(CLIENT_NAME, a, backends, hooks, output),
     }
 }

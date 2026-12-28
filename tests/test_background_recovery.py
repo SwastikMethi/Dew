@@ -519,26 +519,26 @@ def test_bar_replans_on_fresh_frame_even_when_pixels_match(monkeypatch, error):
     asyncio.run(asyncio.wait_for(run(), 9))
 
 
-def test_bar_stops_after_five_replans(monkeypatch):
+def test_bar_stops_after_three_replans(monkeypatch):
     from test_server import frame
 
     as_brain_host(monkeypatch, "windows")
     monkeypatch.setenv("FREEFALL_TERRA_PORTABLE", "1")
     seen = []
-    planner(monkeypatch, [["press ctrl+l"], ["press ctrl+t"], ["press ctrl+f"], ["press ctrl+a"], ["press ctrl+l"], ["press ctrl+t"]], seen)
+    planner(monkeypatch, [["press ctrl+l"], ["press ctrl+t"], ["press ctrl+f"], ["press ctrl+a"]], seen)
 
     async def run():
         async with client("drive", platform="windows", drive_consent=True) as (ws, s):
             s.cfg.provider = "chatgpt:gpt-6.1-terra"
             monkeypatch.setattr(s, "require_key", lambda *_: None)
             await send(ws, "input.text.append", text="compare prices", terra_voice=True, source="voice")
-            for attempt in range(6):
+            for attempt in range(4):
                 cmd = (await until(ws, "computer.commands"))["cmds"][0]
                 await refuse(ws, cmd, "stale_target")
-                if attempt < 5:
+                if attempt < 3:
                     await until(ws, "computer.label.updated", label="Refreshing view")
                     await ws.send(frame(18 + attempt))
             await until(ws, "task.updated", state="stopped")
-            assert len(seen) == 6
+            assert len(seen) == 4
 
     asyncio.run(asyncio.wait_for(run(), 10))

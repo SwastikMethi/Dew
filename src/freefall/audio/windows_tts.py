@@ -32,11 +32,11 @@ def chunks(text, *, short_start=True):
             yield sentence
 
 
-def stream(turn, text, render, play, status, *, local=True):
+def stream(turn, text, render, play, status):
     # Exactly one chunk ahead. Never accumulate a whole answer in PCM.
     with ThreadPoolExecutor(max_workers=1) as worker:
         pending = None
-        for seq, sentence in enumerate(chunks(text, short_start=local)):
+        for seq, sentence in enumerate(chunks(text)):
             audio = render(sentence)
             if pending:
                 pending.result()
@@ -44,48 +44,6 @@ def stream(turn, text, render, play, status, *, local=True):
             pending = worker.submit(play, audio)
         pending.result()
     status(f"DONE {turn} {seq + 1}")
-
-
-def credential():
-    import ctypes as c
-
-    class Credential(c.Structure):
-        _fields_ = [
-            ("flags", c.c_ulong), ("type", c.c_ulong), ("target", c.c_void_p),
-            ("comment", c.c_void_p), ("modified", c.c_ulong * 2),
-            ("size", c.c_ulong), ("blob", c.c_void_p),
-        ]
-
-    entry = c.POINTER(Credential)()
-    api = c.windll.advapi32
-    if not api.CredReadW("Terra.OpenAI.TTS", 1, 0, c.byref(entry)):
-        raise ValueError("Missing Windows generic credential")
-    try:
-        data = entry.contents
-        key = c.string_at(data.blob, data.size).decode("utf-16-le")
-        if not key or not key.isascii() or not key.isprintable():
-            raise ValueError("Invalid speech credential")
-        return key
-    finally:
-        api.CredFree(entry)
-
-
-def cloud_pcm(text, key):
-    import http.client
-    conn = http.client.HTTPSConnection("api.openai.com", timeout=10)
-    try:
-        body = json.dumps(dict(model="gpt-4o-mini-tts", voice="coral", input=text, response_format="pcm"))
-        conn.request(method="POST", url="/v1/audio/speech", body=body, headers={
-            "Authorization": "Bearer " + key, "Content-Type": "application/json",
-        })
-        reply = conn.getresponse()
-        if reply.status != 200 or reply.getheader("Content-Type", "").split(";")[0] not in (
-            "audio/pcm", "application/octet-stream", "audio/raw",
-        ):
-            raise ValueError("Invalid speech response")
-        return reply.read(24000 * 2 * 120 + 1)
-    finally:
-        conn.close()
 
 
 def wav(pcm):
@@ -101,7 +59,16 @@ def wav(pcm):
 class Libra:
     def __init__(self, model):
         from libra_tts import LibraTTS
-        self.engine = LibraTTS(model=str(model), backend="cuda", batch_size=1)
+        backend = "onnx" if (Path(model) / "onnx").is_dir() else "cuda"
+        if backend == "cuda" and Path(model).parent.parent.name == "libra-cuda":
+            import torch
+
+            if not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 1_250_000_000:
+                raise RuntimeError("CUDA unavailable or insufficient free VRAM")
+        self.engine = LibraTTS(model=str(model), backend=backend, batch_size=1)
+        if backend == "cuda" and Path(model).parent.parent.name == "libra-cuda" and self.engine.backend.device.type != "cuda":
+            raise RuntimeError("Libra could not initialize CUDA")
+        self.backend = backend
 
     def create(self, text, **_):
         samples = self.engine.synthesize(text, lang="auto")
@@ -112,10 +79,9 @@ class Libra:
 
 def main():
     runtime, model = map(Path, sys.argv[1:3])
-    cloud = sys.argv[3:] == ["cloud"]
     engine = None
 
-    if model.name != "libra":
+    if model.name != "libra" or (model / "onnx").is_dir() or model.parent.parent.name == "libra-cuda":
         sys.path.insert(0, str(runtime))
         sys.path.append(str(runtime.parent / "voice-runtime"))
 
@@ -135,17 +101,11 @@ def main():
 
     prepared = None
 
-    def render(text, status=None):
-        nonlocal cloud, prepared
+    def render(text):
+        nonlocal prepared
         cached, prepared = prepared, None
         if cached and cached[0] == text:
             return cached[1]
-        if cloud:
-            try:
-                return wav(cloud_pcm(text, credential()))
-            except Exception:
-                cloud = False
-                status("LOCAL")
         import numpy as np
         samples, rate = load().create(text, voice="af_heart", speed=1.0, lang="en-us")
         if rate != 24000 or not 0 < len(samples) <= rate * 120 or not np.isfinite(samples).all():
@@ -155,7 +115,7 @@ def main():
     def prepare(text):
         nonlocal prepared
         prepared = None
-        if text and not cloud:
+        if text:
             first = next(chunks(text))
             prepared = first, render(first)
 
@@ -181,7 +141,7 @@ def main():
             nonlocal device
             if stopped.is_set():
                 raise InterruptedError
-            data = render(part, report)
+            data = render(part)
             if device is None and sd is not None and not stopped.is_set():
                 device = opening.result()
                 if device is not None and not stopped.is_set():
@@ -204,7 +164,7 @@ def main():
                         device.write(block)
 
         try:
-            stream(turn, text, synthesize, play, report, local=not cloud)
+            stream(turn, text, synthesize, play, report)
         except Exception:
             report("FAILED")
         finally:
@@ -220,11 +180,10 @@ def main():
             render("Hi.")
 
     with ThreadPoolExecutor(max_workers=1) as worker, ThreadPoolExecutor(max_workers=1) as devices:
-        if not cloud:
-            future = worker.submit(warm)
-            if model.name == "libra":
-                future.result()
-                print("WARM", flush=True)
+        future = worker.submit(warm)
+        if model.name == "libra":
+            future.result()
+            print(f"WARM {engine.backend}", flush=True)
         active = None
         for line in sys.stdin:
             try:

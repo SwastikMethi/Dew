@@ -38,9 +38,10 @@ def wxs() -> ET.Element:
 
 def test_the_package_keeps_its_identity():
     pkg = wxs().find(f"{W}Package")
-    # The same upgrade code, so a new MSI upgrades the v0.2.0 one in place.
-    assert pkg.get("UpgradeCode") == "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
-    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "Freefall"
+    # Dew has a distinct upgrade family and install folder to preserve independent Freefall installations.
+    assert pkg.find(f".//{W}Directory[@Id='INSTALLFOLDER']").get("Name") == "Dew"
+    assert pkg.get("UpgradeCode") == "EBC18704-1E49-4306-ACFF-9229D830739D"
+    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "Dew"
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
@@ -49,9 +50,11 @@ def test_a_start_menu_entry_runs_the_launcher():
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
-    assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+    links = comp.findall(f"{W}Shortcut")
+    assert [(link.get("Name"), link.get("Arguments")) for link in links] == [("Dew", "--companion"), ("Dew Bar", "--bar")]
+    for link in links:
+        assert link.get("Target") == "[INSTALLFOLDER]bin\\Dew.exe"
+        assert link.get("WorkingDirectory") == "INSTALLFOLDER"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
@@ -144,7 +147,7 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK"}, "the check sees our properties"
+    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPPRODUCTICON"}, "the check sees our properties"
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
@@ -154,10 +157,9 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
-def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+def test_the_msi_ships_gui_and_console_launchers():
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == ["clients\\target\\release\\freefall-windows.exe"]
+    assert copied == ["clients\\target\\release\\freefall-windows.exe", "clients\\target\\release\\dew.exe"]
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
@@ -321,13 +323,13 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         job = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)
         assert job.index("build-msi.ps1") < job.index("check-msi.ps1"), name
     for needle in (
-        'DisplayName -ceq "Freefall"',
-        "Start Menu\\Programs\\Freefall.lnk",
+        'DisplayName -ceq "Dew"',
+        "Start Menu\\Programs\\Dew.lnk",
         'Join-Path $InstallDir "freefall.cmd"',
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",
-        "still lists Freefall after uninstall",
+        "still lists Dew after uninstall",
         "is still there after uninstall",
         "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
     ):

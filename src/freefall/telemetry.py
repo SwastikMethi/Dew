@@ -61,10 +61,11 @@ class TerraLog(Telemetry):
     sensitive = re.compile(r"(?i)password|passcode|secret|bearer|cookie|authorization|api.?key|token|"
                            r"\b(pin|otp|cvv|type|paste|insert)\b|[\w.+-]+@|\d(?:[ -]?\d){12,}")
 
-    def __init__(self, runs_dir, clock, session_id):
+    def __init__(self, runs_dir, clock, session_id, *, retention_days=30):
         super().__init__(runs_dir, clock, session_id, enabled=False)
         self.failed = self.warned = False
         self.task = self.turn = None
+        self.retention_days = retention_days
         self.next_cleanup = 0
         try:
             folder = Path(runs_dir)
@@ -91,12 +92,12 @@ class TerraLog(Telemetry):
             return
         try:
             now = time.time()
-            if now >= self.next_cleanup:
+            if self.retention_days and now >= self.next_cleanup:
                 self.next_cleanup = now + 86400
                 for f in self.path.parent.glob("terra-s_*.jsonl"):
                     if (re.fullmatch(r"terra-s_[0-9a-f]{32}\.jsonl", f.name)
                             and not f.is_symlink() and f.is_file() and f != self.path
-                            and f.stat().st_mtime < now - 30 * 86400):
+                            and f.stat().st_mtime < now - self.retention_days * 86400):
                         f.unlink(missing_ok=True)
             if type_ in ("input", "task_start"):
                 self.task, self.turn = fields.get("task_id"), None
@@ -120,6 +121,66 @@ class TerraLog(Telemetry):
             super().close()
         except OSError:
             self.failed = True
+
+
+class DewLog:
+    """Check the companion's atomic preference on every event, including reused sessions."""
+    failed = warned = False
+
+    def __init__(self, clock, session_id):
+        self.clock = clock
+        self.session_id = session_id
+        self.writer = None
+
+    def event(self, type_, **fields):
+        try:
+            root = Path(os.environ["LOCALAPPDATA"]) / "Dew"
+            settings = root / "settings.json"
+            if not root.is_absolute() or any(
+                p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                for p in (settings, *settings.parents)
+            ):
+                raise OSError("Redirected settings")
+            if not settings.exists() or json.loads(settings.read_bytes()).get("detailedLogs") is not True:
+                self.writer = None
+                self.failed = self.warned = False
+                return
+            folder = root / "Diagnostics" / "Detailed"
+            if self.writer and not self.writer.path.exists():
+                self.writer = None
+            if self.writer is None:
+                if type_ == "session_end":
+                    return
+                # The companion expires detailed files even when logging is disabled.
+                self.writer = TerraLog(folder, self.clock, self.session_id, retention_days=None)
+                self.session_id = "s_" + uuid.uuid4().hex
+                if self.writer.failed:
+                    self.failed = True
+                    self.writer = None
+                    return
+                self.identity = os.fstat(self.writer._fh.fileno())
+            else:
+                # Never keep a handle open across a toggle or append to a replacement.
+                fd = os.open(self.writer.path, os.O_WRONLY | os.O_APPEND)
+                self.writer._fh = os.fdopen(fd, "a", encoding="utf-8")
+                stat = os.fstat(fd)
+                if stat.st_nlink != 1 or not os.path.samestat(self.identity, stat):
+                    raise OSError("Replaced log")
+            self.writer.event(type_, **fields)
+            self.failed = self.writer.failed
+        except Exception:
+            self.failed = True
+        finally:
+            if self.writer:
+                try:
+                    Telemetry.close(self.writer)
+                except OSError:
+                    self.failed = True
+
+    def close(self):
+        if self.writer:
+            self.event("session_end")
+            self.writer = None
 
 
 class RunRecordError(ValueError):

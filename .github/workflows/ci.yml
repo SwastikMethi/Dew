@@ -209,11 +209,11 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the MSI
         shell: pwsh
-        run: clients/windows/packaging/build-msi.ps1 -HostPython python
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python -AllowUnconfigured
       - name: Install, check and remove the MSI
         shell: pwsh
         run: |
-          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Dew-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
           # What the package ships: launchers, Start menu entry, PATH, setup pages.
           python -I scripts/ci/check_msi.py tables $msi[0].FullName

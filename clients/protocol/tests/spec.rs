@@ -252,3 +252,17 @@ fn frames_parse_and_encode() {
     }
     assert!(encode_brain("session.create", "i", "s", 0.0, &json!({})).is_err());
 }
+
+#[test]
+fn ripple_cancel_codes_and_legacy_replies() {
+    for code in ["denied", "approval_timeout", "target_changed", "cancelled", "prompt_unavailable"] {
+        let reply = json!({"confirm_id":"a","approved":false,"reason":code});
+        assert!(ClientEvent::decode("confirm.reply", reply.clone()).is_ok());
+        let parsed: freefall_protocol::ConfirmReply = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+    }
+    assert!(ClientEvent::decode("confirm.reply", json!({"confirm_id":"a","approved":false,"reason":"private"})).is_err());
+    let legacy = json!({"confirm_id":"a","approved":false});
+    let parsed: freefall_protocol::ConfirmReply = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+}

@@ -361,6 +361,7 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
         return subprocess.run(
             argv,
             capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
@@ -529,6 +530,7 @@ class ProcessTransport(Transport):
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 *self.argv,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 cwd=self.cwd,
                 env=self.env,
                 stdin=asyncio.subprocess.PIPE,
@@ -607,6 +609,7 @@ class CodexClient:
         self._threads: dict[str, asyncio.Queue] = {}
         self._reader: asyncio.Task | None = None
         self.closed = False
+        self.login_events: asyncio.Queue = asyncio.Queue()
         self.account: dict | None = None
         self.loop = asyncio.get_running_loop()
 
@@ -628,6 +631,9 @@ class CodexClient:
         try:
             while (msg := await self.t.recv()) is not None:
                 if "method" in msg:
+                    if msg["method"] == "account/login/completed":
+                        self.login_events.put_nowait(msg.get("params") or {})
+                        continue
                     tid = (msg.get("params") or {}).get("threadId") if isinstance(msg.get("params"), dict) else None
                     q = self._threads.get(tid) if tid else None
                     if q is not None:
@@ -642,6 +648,7 @@ class CodexClient:
             pass
         finally:
             self.closed = True
+            self.login_events.put_nowait(None)
             gone = ProviderError(
                 "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
             )
@@ -707,7 +714,11 @@ _LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = 
 
 
 async def shared_client(
-    argv: list[str], cwd: str | None, transport_factory: Callable[[list[str], str | None], Transport] | None = None
+    argv: list[str],
+    cwd: str | None,
+    transport_factory: Callable[[list[str], str | None], Transport] | None = None,
+    *,
+    sign_in=None,
 ) -> CodexClient:
     loop = asyncio.get_running_loop()
     key = tuple(argv)
@@ -727,6 +738,8 @@ async def shared_client(
         try:
             await client.start()
             await verify_no_mcp(client, disabled_mcp_servers(argv))
+            if sign_in and not client.account:
+                await sign_in(client)
         except BaseException:
             await client.close()
             raise
@@ -820,11 +833,11 @@ class ChatGPTProvider:
             self._argv = launch_argv(self.codex_bin)
         return self._argv
 
-    async def _client(self) -> CodexClient:
+    async def _client(self, *, sign_in=None) -> CodexClient:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-        client = await shared_client(argv, self.workdir, self._factory)
+        client = await shared_client(argv, self.workdir, self._factory, sign_in=sign_in)
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client

@@ -920,6 +920,8 @@ class Brain:
         this one may have sent keys elsewhere (`keeps_app`); then None for the
         rest of the turn."""
         v, a = cmd.verb, cmd.args
+        if v in ("click", "double", "drag") and self.table and getattr(self.gate, "visual_desktop", False):
+            a["reviewed_table"] = self.table.table
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
         out: list[dict | None] = []
@@ -927,6 +929,8 @@ class Brain:
         if v in ("click", "double") and "x" in a:
             out.append(self._hit(a["x"], a["y"]))
         elif v == "drag":
+            if getattr(self.gate, "ripple", False) and self.gate.terra_request is not None:
+                out.append(self._hit(a["x1"], a["y1"]))
             out.append(self._hit(a["x2"], a["y2"]))
         elif (
             v in ("hold", "release")
@@ -934,7 +938,8 @@ class Brain:
             and self._pointer_at is not None
         ):
             out.append(self._hit(*self._pointer_at))
-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
+        elif focus_key or (v == "type" and (getattr(self.gate, "visual_desktop", False)
+                                             or any(c in a["text"] for c in " \n\r"))):
             out += self._focused()
         targets = [e for e in out if e]
         # Planned state after this line.
@@ -1735,7 +1740,14 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        visual = getattr(self.gate, "visual_desktop", False)
+        if visual:
+            self._focus = None
+            self.table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
+            if self.table and self.table.frame_seq != frame.seq:
+                self.table = None
+        else:
+            self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1897,11 +1909,18 @@ class Brain:
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
                 context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                if visual and self.elements:
+                    # A late table may add risk evidence, never new IDs to the parser.
+                    latest = self.elements.for_frame(frame.width, frame.height)
+                    if latest and latest.frame_seq == frame.seq:
+                        self.table = latest
                 plan = self._plan(p)
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
-                if p.verb == "done":
+                if p.verb == "done" or (visual and p.verb in (
+                    "click", "double", "drag", "scroll", "el_press", "open", "type", "el_type", "press"
+                ) and not self._planned_held):
                     done_queued = True
 
         guard = StreamGuard()

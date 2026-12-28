@@ -2,7 +2,7 @@
 # a DRAFT release with them, SHA256SUMS, an SBOM and build provenance
 # attestations. Never publishes: a maintainer reads the draft and publishes it.
 #   Freefall-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
-#   Freefall-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
+#   Dew-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
 #                                   pinned python.org embeddable Python, signed by the PSF)
 name: Release
 
@@ -102,6 +102,8 @@ jobs:
       - name: Build the MSI
         shell: pwsh
         env:
+          DEW_PUBLIC_PROJECT: ${{ vars.DEW_SUPABASE_URL }}
+          DEW_PUBLIC_KEY: ${{ vars.DEW_SUPABASE_PUBLISHABLE_KEY }}
           TAG: ${{ github.ref_name }}
         run: |
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
@@ -109,16 +111,16 @@ jobs:
           clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
           # What the package ships: launchers, Start menu entry, PATH, setup
           # pages (the v0.2.0 MSI had none of the first or the last two).
-          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/Freefall-$version-x64.msi"
+          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/Dew-$version-x64.msi"
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           # Install it on this runner, check what a user sees, and remove it.
-          clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/Freefall-$version-x64.msi" -Version $version
+          clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/Dew-$version-x64.msi" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item "clients/windows/packaging/out/Freefall-$version-x64.msi" out/Freefall-windows-x64.msi
+          Copy-Item "clients/windows/packaging/out/Dew-$version-x64.msi" out/Dew-windows-x64.msi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-msi
-          path: out/Freefall-windows-x64.msi
+          path: out/Dew-windows-x64.msi
           if-no-files-found: error
           retention-days: 7
 
@@ -170,6 +172,7 @@ jobs:
         run: |
           notes="docs/release-notes/$TAG.md"
           if [ -f "$notes" ]; then how=(--notes-file "$notes"); else how=(--generate-notes); fi
+          if [ "$TAG" = "v0.3.12" ]; then how+=(--prerelease); fi
           d=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
           case "$d" in
             true)

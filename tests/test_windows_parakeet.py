@@ -183,29 +183,13 @@ def test_shunya_repetition_and_timeout_never_become_commands(monkeypatch):
         live.close()
 
 
-@pytest.mark.parametrize("error,reason", [(None, None), (TimeoutError(), "timed out"),
-    (RuntimeError("STT HTTP 429: secret"), "quota exceeded"), (RuntimeError("secret"), "transcription failed")])
-def test_groq_completed_speech_only(error, reason):
-    import asyncio
-    from unittest.mock import AsyncMock
-    from freefall.audio.windows_shunya import TrialError, groq_final
-
-    provider = SimpleNamespace(transcribe=AsyncMock(return_value="Open Chrome", side_effect=error))
-    if error:
-        with pytest.raises(TrialError, match=reason) as caught:
-            asyncio.run(groq_final(provider, b"audio"))
-        assert "secret" not in str(caught.value)
-    else:
-        assert asyncio.run(groq_final(provider, b"audio")) == "Open Chrome"
-    provider.transcribe.assert_awaited_once_with(b"audio", 16000)
-
-
-def test_groq_requires_key_before_loading_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model", ["groq", "cloud", "../other"])
+def test_only_local_models_can_start(tmp_path, monkeypatch, model):
     from freefall.audio.windows_shunya import Shunya, TrialError
 
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
-    with pytest.raises(TrialError, match="GROQ_API_KEY"):
-        Shunya(tmp_path, "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "unused")
+    with pytest.raises(TrialError, match="Invalid local model"):
+        Shunya(tmp_path, model)
 
 
 def test_late_final_never_published():
@@ -233,3 +217,35 @@ def test_stop_fences_every_session():
     requests = sessions(io.StringIO('{"stream":true}\nSTOP\n{}\nSTOP\n' * 20), reply)
     assert [raw for raw, _ in requests] == ['{"stream":true}', '{}'] * 20
     assert reply.getvalue().splitlines() == ["STOPPED"] * 40
+
+
+def test_managed_cuda_warm_failure_retries_cpu(monkeypatch, tmp_path):
+    import os
+    import sys
+    from types import SimpleNamespace
+    from freefall.audio.windows_shunya import Shunya, LiveDecoder
+
+    devices = []
+
+    class Model:
+        def __init__(self, path, device, compute_type, **kwargs):
+            devices.append((device, compute_type))
+
+        def transcribe(self, *args, **kwargs):
+            raise RuntimeError("out of memory")
+
+    runtime = tmp_path / "voice-runtime"
+    (runtime / "nvidia/cublas/bin").mkdir(parents=True)
+    (runtime / "faster_whisper").mkdir()
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    monkeypatch.delenv("DEW_STT_CPU", raising=False)
+    monkeypatch.setattr(os, "add_dll_directory", lambda _: None, raising=False)
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Model))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_supported_compute_types=lambda _: {"int8_float16"}))
+    model = Shunya(tmp_path / "stt-trial", "turbo")
+    assert devices == [("cuda", "int8_float16"), ("cpu", "int8")]
+    decoder = LiveDecoder(model)
+    decoder.start(0)
+    assert decoder.next_preview == float("inf")
+    decoder.close()

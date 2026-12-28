@@ -156,7 +156,14 @@ mod app {
             child(
                 hwnd,
                 w!("BUTTON"),
-                w!("Press me"),
+                match std::env::var("DEW_FIXTURE_BUTTON").as_deref() {
+                    Ok("Search") => w!("Search"),
+                    Ok("Next") => w!("Next"),
+                    Ok("Settings") => w!("Settings"),
+                    Ok("Cancel") => w!("Cancel"),
+                    Ok("Send") => w!("Send"),
+                    _ => w!("Press me"),
+                },
                 WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
                 BUTTON_ID,
                 [100, 110, 140, 34],

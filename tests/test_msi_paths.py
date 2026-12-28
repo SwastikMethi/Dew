@@ -26,8 +26,12 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     shutil.copyfile(REPO / CHECK_MSI, root / CHECK_MSI)
     exe = root / "clients/target/release/freefall-windows.exe"
     exe.parent.mkdir(parents=True)
+    assets = exe.parent / "companion"
+    assets.mkdir()
+    (assets / "app.html").write_text("fixture")
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
+    exe.with_name("dew.exe").write_bytes(client)
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"
@@ -44,7 +48,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     function Invoke-WebRequest { throw 'stopped before download' }
     try {
         $script = Join-Path $env:CHECKOUT 'clients\windows\packaging\build-msi.ps1'
-        & $script -PythonUrl offline -PythonSha256 ('0' * 64)
+        & $script -AllowUnconfigured -PythonSha256 ('0' * 64)
     } catch {
         if ($_.Exception.Message -ne 'stopped before download') { throw }
         exit 0
@@ -60,3 +64,5 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == client
+    assert (stage / "bin/Dew.exe").read_bytes() == client
+    assert (stage / "bin/companion/app.html").read_text() == "fixture"

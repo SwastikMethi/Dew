@@ -11,6 +11,10 @@ publish.workspace = true
 name = "freefall-windows"
 path = "src/main.rs"
 
+[[bin]]
+name = "dew"
+path = "src/bin/dew.rs"
+
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
 [[bin]]
@@ -62,6 +66,7 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Magnification",
     "Win32_UI_Controls",
+    "Win32_UI_Shell",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

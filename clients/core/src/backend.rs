@@ -16,12 +16,36 @@ pub struct Frame {
     pub owner: Option<TargetBinding>,
 }
 
+/// Local samples from the shared monitor only. Never sent or written to disk.
+pub struct DesktopView {
+    pub monitor: isize,
+    pub size: [usize; 2],
+    pub pixels: Vec<[u8; 3]>,
+}
+
+impl DesktopView {
+    pub fn matches(&self, live: &Self, point: (i64, i64), mapping: &crate::plan::Mapping) -> bool {
+        if self.monitor != live.monitor || self.size != live.size
+            || mapping.to_global(point.0, point.1).is_err() {
+            return false;
+        }
+        let [w, h] = self.size;
+        let x = point.0 as usize * w / mapping.frame[0] as usize;
+        let y = point.1 as usize * h / mapping.frame[1] as usize;
+        (y.saturating_sub(3)..(y + 4).min(h)).all(|row| {
+            let range = row * w + x.saturating_sub(3)..row * w + (x + 4).min(w);
+            self.pixels[range.clone()] == live.pixels[range]
+        })
+    }
+}
+
 pub trait Capture {
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
     /// coordinates (X11) or cannot change (portal snapshots). The session
     /// calls this at the top of every capture cycle.
     fn refresh(&mut self) {}
+    fn desktop_view(&mut self, _display: u32, _live: bool) -> Option<DesktopView> { None }
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
@@ -58,6 +82,7 @@ pub trait Accessibility {
     /// Selected and focused controls in the last tree, for local approval checks.
     fn tabs(&self) -> Vec<(String, bool, Vec<i32>)> { Vec::new() }
     fn select_tab(&self, _id: &[i32]) -> Result<(), &'static str> { Err("Cannot select tab.") }
+    fn keyboard_focus(&self) -> Option<(Vec<i32>, String, String)> { None }
     fn approval_selection(&self) -> Vec<(usize, bool, String)> { Vec::new() }
 
     /// The bound target's accessibility tree, rects in pixels of the frame
@@ -105,7 +130,9 @@ pub trait Input {
     fn window_title(&self) -> Option<String> { None }
 
     fn input_epoch(&self) -> u64 { 0 }
+    fn motion_epoch(&self) -> u32 { 0 }
     fn restore_bar_focus(&self, _window: usize, _owner: TargetBinding, _epoch: u64) {}
+    fn keyboard_window(&self) -> Option<usize> { self.focused_window() }
     fn focused_window(&self) -> Option<usize> {
         None
     }

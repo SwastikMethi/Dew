@@ -73,6 +73,7 @@ pub struct WinAx {
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
+    protected_focus: bool,
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
 }
@@ -108,6 +109,7 @@ impl WinAx {
                 foreground_only: false,
                 uia,
                 cache,
+                protected_focus: false,
                 store: Vec::new(),
                 last: Vec::new(),
             })
@@ -142,6 +144,9 @@ impl WinAx {
                 ],
                 ..Default::default()
             };
+            if (is_password || under_password) && cached_bool(e, UIA_HasKeyboardFocusPropertyId.0) {
+                self.protected_focus = true;
+            }
             self.store.push(e.clone());
             if uia::reads_value(control_type, is_password, under_password)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -272,6 +277,20 @@ impl Accessibility for WinAx {
         Err("Tab changed. Retry.")
     }
 
+    fn keyboard_focus(&self) -> Option<(Vec<i32>, String, String)> {
+        if self.protected_focus { return Some((vec![], "password".into(), String::new())); }
+        let mut focused = self.store.iter().filter(|e| unsafe { cached_bool(e, UIA_HasKeyboardFocusPropertyId.0) });
+        let e = focused.next()?;
+        if focused.next().is_some() { return None; }
+        unsafe {
+            if e.CachedIsPassword().ok()?.as_bool() {
+                return Some((vec![], "password".into(), String::new()));
+            }
+            let role = crate::uia::role(e.CachedControlType().ok()?.0);
+            Some((runtime_id(e)?, role.into(), e.CachedName().ok()?.to_string()))
+        }
+    }
+
     fn approval_selection(&self) -> Vec<(usize, bool, String)> {
         // SAFETY: only cached properties of the last bound tree. Never read field values.
         self.store.iter().enumerate().filter_map(|(index, e)| unsafe {
@@ -304,6 +323,7 @@ impl Accessibility for WinAx {
     }
 
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.protected_focus = false;
         self.store.clear();
         self.last.clear();
         if probe::start_time(target.pid) != Some(target.start_time) {

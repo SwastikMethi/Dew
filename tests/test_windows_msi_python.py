@@ -64,10 +64,11 @@ def test_every_python_org_binary_needs_its_exact_signer():
     psf = re.search(r"\$PsfThumbprints = @\((.*?)\n\)", SCRIPT, re.S).group(1)
     ms = dict(re.findall(r'"([0-9A-F]+)" = "([^"]+)"', re.search(r"\$MsSigners = @\{(.*?)\n\}", SCRIPT, re.S).group(1)))
     thumbs = re.findall(r'"([0-9A-F]+)"', psf) + list(ms)
-    assert len(thumbs) == 5 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
+    assert len(thumbs) == 6 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
     # The runtime DLLs' own signature, and the Windows system catalog's that a
     # Windows runner reported for vcruntime140_1.dll (public msi job, 49a36d7).
     assert ms == {
+        "667BBA1E1F478221AA65DE4F75187A751B03A453": "Microsoft Windows",  # Windows Production PCA 2026
         "2650247AC56048BC7928663C02733D25898A1D6E": "Microsoft Windows Software Compatibility Publisher",
         "AD714D3C4B2B794A95441375C954130E9109EF4C": "Microsoft Windows",
     }

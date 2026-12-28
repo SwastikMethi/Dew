@@ -48,7 +48,7 @@ fn moves(records: &[Record]) -> bool {
         .any(|r| matches!(r,Record::Mouse{flags,..} if flags & MOUSEEVENTF_MOVE !=0))
 }
 
-pub(super) fn send_if_current(before: u32, records: &[Record], send: fn(&[Record]) -> usize) -> usize {
+pub(super) fn send_if_current(before: u32, records: &[Record], send: impl FnOnce(&[Record]) -> usize) -> usize {
     if moves(records) && takeover_count() != before {
         return 0;
     }
@@ -63,6 +63,20 @@ pub(super) fn session() -> std::io::Result<Doodle> {
 }
 
 impl Doodle {
+    #[cfg(test)]
+    pub(super) fn test_window(&self) -> HWND {
+        // Other Dew sessions can have a pointer with the same title.
+        let mut previous = None;
+        loop {
+            // SAFETY: only enumerate windows and read the owning thread ID.
+            unsafe {
+                let h = FindWindowExW(None, previous, w!("STATIC"), w!("Terra pointer")).unwrap();
+                if GetWindowThreadProcessId(h, None) == self.1 { return h; }
+                previous = Some(h);
+            }
+        }
+    }
+
     fn show(&mut self) -> std::io::Result<()> {
         let child = self.0.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
         child.stdin.as_mut().unwrap().write_all(&[1])?;
@@ -153,7 +167,7 @@ impl Overlay {
             let overlay = Self(hwnd, side);
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
             let icon = CreateIconFromResourceEx(
-                include_bytes!("../../terra/Terra.png"),
+                include_bytes!("../../terra/drop.png"),
                 true,
                 0x30000,
                 side,

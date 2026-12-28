@@ -194,6 +194,13 @@ pub fn drive_allowed() -> bool {
     drive_path().is_some_and(|p| enabled(&p))
 }
 
+pub fn set_drive_allowed(allow: bool) -> Result<(), String> {
+    let path = drive_path().ok_or("No user profile")?;
+    create_private_dir(path.parent().ok_or("No settings directory")?)
+        .and_then(|_| std::fs::write(path, if allow { "enabled" } else { "disabled" }))
+        .map_err(|e| e.to_string())
+}
+
 pub fn drive_settings() -> Result<(), String> {
     let path = drive_path().ok_or("No user profile")?;
     let state = if enabled(&path) { "on" } else { "off" };
@@ -206,9 +213,7 @@ pub fn drive_settings() -> Result<(), String> {
         "" => return Ok(()),
         _ => return Err("Setting unchanged. Use ON or OFF.".into()),
     };
-    create_private_dir(path.parent().ok_or("No settings directory")?)
-        .and_then(|_| std::fs::write(&path, value))
-        .map_err(|e| e.to_string())?;
+    set_drive_allowed(value == "enabled")?;
     eprintln!("Drive {value}");
     Ok(())
 }

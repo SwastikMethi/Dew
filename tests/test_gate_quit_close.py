@@ -228,7 +228,7 @@ def test_voice_request_ids_expire_and_resolve_only_once():
     from types import SimpleNamespace
 
     async def check():
-        s = SimpleNamespace(pending={})
+        s = SimpleNamespace(pending={}, confirmations_pending=set())
         async def send(kind, **data):
             assert kind == "confirm.request"
 
@@ -236,13 +236,14 @@ def test_voice_request_ids_expire_and_resolve_only_once():
         assert await Session.request(s, "old", "confirm.request", 0) is None
         live = asyncio.create_task(Session.request(s, "live", "confirm.request", 1))
         await asyncio.sleep(0)
+        assert s.confirmations_pending == {"live"}
         Session.resolve(s, "old", True)
         Session.resolve(s, "wrong", True)
         assert not s.pending["live"].done()
         Session.resolve(s, "live", False)
         Session.resolve(s, "live", True)
         assert await live is False
-        assert not s.pending
+        assert not s.pending and not s.confirmations_pending
 
     asyncio.run(check())
 

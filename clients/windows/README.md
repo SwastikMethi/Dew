@@ -1,8 +1,70 @@
-# Freefall for Windows
+# Dew for Windows
 
-The Windows client: the shared Rust core (`../core`) plus real Windows
-backends. One binary, `freefall-windows`, talks to the brain over the loopback
-WebSocket like the macOS app does.
+Open **Dew** to configure the companion or **Dew Bar** to toggle the
+floating window. Ctrl+Space works while the tray host runs. Closing the
+companion keeps the host running. The minus button hides the bar. Choose **Exit Dew** from the tray to
+stop it. Automatic startup is off until enabled in Settings.
+
+## Installing the beta
+
+Open the x64 MSI published on the [Releases page](https://github.com/SwastikMethi/Dew/releases).
+Compare the result of `Get-FileHash .\Dew-windows-x64.msi -Algorithm SHA256`
+with the `Dew-windows-x64.msi` line in that release’s `SHA256SUMS`.
+The beta is unsigned. SmartScreen may warn, and Smart App Control or managed Windows policies may block it.
+Install over an older Dew build to upgrade. Close Dew from the tray before upgrading.
+
+When a planned action fails, Dew checks whether it ran. If Windows cannot
+confirm the result, Dew checks the screen and asks when the outcome remains
+unclear. Answer yes only if the action took effect. After three unsuccessful
+recovery attempts for one step, Dew asks whether to try again. You can stop
+at any time. A recovery answer cannot replace a required approval.
+
+The companion writes failure and recovery records to
+`%LOCALAPPDATA%\Dew\Diagnostics`. They contain timing, a random reference,
+mode, action category, reason, attempt count and outcome. They exclude
+commands, screenshots, spoken or typed text, window titles and credentials.
+They stay on this PC. Dew clears records older than seven days at startup
+and hourly while running. If reporting a problem, share the reason code
+and time from the latest record.
+
+The installer uses a separate Dew upgrade family and installation directory.
+The CLI still uses the freefall command names. If an older CLI is also on
+PATH, use the full path under `%ProgramFiles%\Dew\bin`.
+
+Guest keys last for the current process. To build with account support, set
+`DEW_PUBLIC_PROJECT` to the HTTPS project URL and `DEW_PUBLIC_KEY` to its
+`sb_publishable_` key before building. The release workflow takes these from
+the repository variables `DEW_SUPABASE_URL` and `DEW_SUPABASE_PUBLISHABLE_KEY`.
+The native client also accepts those two names as runtime overrides.
+Leave both unset for a guest-only package. Never bundle a service-role key.
+Key sync additionally requires the provider connections migration and
+Supabase Vault. Never deploy the SQL stubs from `supabase/local`.
+The companion shows MCP configuration under Settings when it finds
+the bundled Python. Local speech assets are separate from the MSI.
+Open **Voice** or **Local models** to download Whisper Large V3 Turbo,
+Shunya or Libra. Dew verifies each asset, converts Shunya on the PC and
+tests the worker before enabling it. Choose **Use** to activate recognition.
+Libra activates automatically for spoken replies. Install Libra first for CPU
+fallback. On a compatible NVIDIA GPU with at least 4 GB of VRAM and a driver
+that supports CUDA 12.8, select **Enable GPU** to download the optional GPU
+files. **Automatic** prefers the installed GPU files. Choose **CPU** or **GPU**
+under **Processing device** to override it. If GPU startup fails, Dew notifies
+you and tries CPU; **Ready · CPU** appears once the CPU worker is ready.
+Use the **Repair** menu to verify Libra or its installed GPU files.
+
+Recognition uses a private CUDA runtime on compatible NVIDIA PCs and otherwise runs on the CPU. The files live
+under `%LOCALAPPDATA%\Dew\speech`. Resume reuses interrupted downloads and
+checks their SHA-256 digests before extraction. The trash button discards
+partial files or removes an installation. Verify and repair checks the model
+and runtime against their installation fingerprint. Older installations
+without a fingerprint need a fresh download on the first repair.
+Typing and text replies remain available without speech downloads.
+
+## CLI
+
+The Windows client uses the shared Rust core (`../core`) and Windows backends.
+`Dew.exe` opens the desktop companion. `freefall-windows.exe` supports the
+console commands below. Both connect to the local brain over a loopback WebSocket.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
@@ -244,11 +306,11 @@ particular apps, Windows versions and display configurations.
 
 ## Packaging
 
-`packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
+`packaging/build-msi.ps1` builds `Dew-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
+to start it on loopback, and `freefall.cmd`, the legacy console launcher. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
@@ -262,11 +324,11 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   stops it when the run ends; the brain also exits when the client's pipe to
   it closes. If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
-  line each. `--fake` never starts one (it is the Start menu entry's check),
+  line each. `--fake` never starts one (it is the console launcher's check),
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
 
-- **The brain proves it is ours.** A brain the client or the Start menu entry
+- **The brain proves it is ours.** A brain the client or the console launcher
   starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
   entry makes it with the bundled Python). Every client run sends a fresh
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
@@ -280,50 +342,24 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   (`freefall-brain.cmd`, no token) is used as it is, and the run prints
   "brain not verified: this launch did not start the brain".
 
-- **A second launch.** A brain started with a token serves only the
-  Freefall that started it. A second Start menu launch, or
-  `freefall-windows` in a terminal, while that brain runs is refused by
-  it: the client says "another Freefall is running ... Close that Freefall
-  first (on Windows, the "Freefall brain" window on the taskbar)" and exits
-  3, and the Start menu entry prints "Freefall is already running" at once
-  instead of waiting a minute for a second brain that cannot get the port.
-  If the first launch's brain window was closed, `freefall-windows` starts
-  its own brain with a fresh token.
-
-- **Keys and hosted services.** The brain the client or the Start menu entry
-  starts keeps the keys set in the shell (that is where the planner's key
-  lives on Windows), but runs with `serve --only-named-hosted`: the safety
-  check and speech-to-text use a hosted model only when you named one
-  (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
-  `FREEFALL_STT`, or `--decider` / `--stt` to `freefall-brain.cmd`).
-  Otherwise the safety check is the offline `local` checker and push to talk
-  is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
-  saying so (public #1250). Every run then prints which hosted services the
-  brain sends the screen, text or audio to, from its `session.created`, for
-  example `hosted services the brain sends screen, text or audio to:
-  Anthropic (planner)`. A self-hosted server is named when its
-  `FREEFALL_<VENDOR>_BASE_URL` in this shell is not loopback; an
-  OpenAI-compatible server without one is named as "set in the brain's
-  config". `freefall-brain.cmd` run by hand does not add the flag.
-
-- **What a user sees.** The installer shows the license, its progress and a
-  last page that says where Freefall was installed and that it is in the
-  Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
-  entry "Freefall" (all users) runs `freefall.cmd`. It first says that the
-  Windows preview plans each task and shows what it would do, and does not
-  click or type yet. It starts the brain in its own minimized window through
-  `freefall-brain.cmd`, unless a brain already answers. It waits up to a
-  minute for the connection check to pass (`freefall-windows --fake` with no
-  task: fake backends, so the check installs no input hooks and captures no
-  screen), then asks for tasks and runs each one with `freefall-windows` in
-  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
-  the build writes them with CRLF line ends. Apps and features lists Freefall
-  with links to the project and its issues, and removes it.
+- **A second launch.** The desktop shortcuts route to the running host.
+  Independent CLI sessions still enforce brain ownership.
+- **Providers.** Select and test a planner in the companion. The test sends
+  synthetic pixels and may incur API charges. The bar lists available models
+  and asks before testing a new one. ChatGPT uses Codex browser sign-in and
+  reconnects on startup if the saved model and login are still available.
+  Anthropic API requires a separately billed key. Saved API key sync under
+  Providers is optional and separate from subscription sign-in.
+  Local speech uses the Windows audio workers. The standalone CLI and MCP
+  server retain their own provider configuration.
+- **Installation.** The two Start menu shortcuts invoke the client with
+  `--companion` or `--bar`. The optional console launcher remains available
+  in the installation folder. Apps and features lists Dew.
 - **Package check.** Before installing anything, the `msi` CI job and the
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
   the MSI's own database and fails unless it ships `freefall.cmd`, both
   `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
-  `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
+  `LICENSE.txt`, the Dew and Dew Bar shortcuts, the PATH entry,
   the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
   Start menu entry and no setup pages (public #1440, #1462). The same script
   runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.

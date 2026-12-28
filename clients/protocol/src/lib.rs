@@ -261,6 +261,8 @@ pub struct InputNack {
 pub struct ConfirmReply {
     pub confirm_id: String,
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::CancelReason>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -390,6 +392,8 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_table: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -401,6 +405,8 @@ pub struct Commands {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ConfirmRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_line: Option<String>,
     pub confirm_id: String,
     #[serde(default)]
     pub cmd_id: Option<String>,
@@ -432,6 +438,8 @@ pub struct AxQuery {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handled_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine: Option<Value>,
     pub task_id: Value,
@@ -554,3 +562,8 @@ mod tests {
         );
     }
 }
+
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason { Denied, TargetChanged, ApprovalTimeout, PromptUnavailable, Cancelled }

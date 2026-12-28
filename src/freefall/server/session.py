@@ -42,6 +42,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
+from . import recovery
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import learning, routines
 
@@ -281,6 +282,7 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self.confirmations_pending = set()
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -297,6 +299,8 @@ class Session:
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.pending_recovery = None
+        self.diagnostics = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -390,17 +394,16 @@ class Session:
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
-        if getattr(cfg, "log_sessions", False):
+        if getattr(cfg, "log_sessions", False) and os.getenv("DEW_COMPANION_LOGS") != "1":
             from ..telemetry import Telemetry
 
-            import os
             from ..telemetry import TerraLog
             writer = TerraLog if os.getenv("FREEFALL_BAR_LOG") == "1" else Telemetry
             self.telemetry = writer(cfg.runs_dir, self.clock, session_id=self.id)
 
     def trace_bar(self, kind, **fields):
-        from ..telemetry import TerraLog
-        if isinstance(self.telemetry, TerraLog):
+        from ..telemetry import DewLog, TerraLog
+        if isinstance(self.telemetry, (TerraLog, DewLog)):
             self.telemetry.event(kind, **fields)
 
     async def emit(self, kind, /, **data):
@@ -409,7 +412,9 @@ class Session:
             log.warned = True
             await self.emit("computer.label.updated", label="Dew logging unavailable")
         if kind in ("error", "task.updated", "computer.safety.finished", "confirm.request", "say"):
-            if kind == "confirm.request" and data.get("summary", "").startswith("Verify: "):
+            if kind == "confirm.request" and "approval_line" in data:
+                self.trace_bar(kind, confirm_id=data["confirm_id"])
+            elif kind == "confirm.request" and data.get("summary", "").startswith("Verify: "):
                 self.trace_bar(kind, **{**data, "summary": " ".join(data["summary"].split()[:2])})
             else:
                 self.trace_bar(kind, **data)
@@ -442,6 +447,8 @@ class Session:
 
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
+        if kind == "confirm.request":
+            self.confirmations_pending.add(key)
         try:
             await self.emit(kind, **data)
             async with asyncio.timeout(timeout):
@@ -450,6 +457,7 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
+            self.confirmations_pending.discard(key)
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -512,6 +520,11 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        if platform == "windows" and self.owner and os.getenv("DEW_WINDOWS_HOST") == "1" and not self.diagnostics:
+            self.diagnostics = recovery.Diagnostics()
+            if os.getenv("DEW_COMPANION_LOGS") == "1":
+                from ..telemetry import DewLog
+                self.telemetry = DewLog(self.clock, self.id)
         self.learning = bool(self.owner and platform == "windows" and "memory.proposals" in self.capabilities)
         if self.learning and self.telemetry:
             self.telemetry.private_text = True
@@ -823,7 +836,8 @@ class Session:
                 if self.owner and d.get("event") in ("playback", "reply", "shortcut", "notice", "answer"):
                     self.trace_bar(d["event"], text=d.get("text"))
             case "input.text.append":
-                self.trace_bar("input", text=d.get("text"), source=d.get("source", "typed"))
+                if not d.get("replay"):
+                    self.trace_bar("input", text=d.get("text"), source=d.get("source", "typed"))
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
                     raise ValueError("invalid replay flag")
@@ -846,7 +860,8 @@ class Session:
                     # title may be model text, so it never becomes a user task.
                     learn = self.learning and not replay and d.get("source") in ("typed", "voice")
                     if (d.get("terra_voice") is True and self.owner and self.platform == "windows"
-                            and not replay and self.cfg.provider == "chatgpt:gpt-6.1-terra"):
+                            and not replay and (self.cfg.provider == "chatgpt:gpt-6.1-terra"
+                                                or os.getenv("DEW_WINDOWS_HOST") == "1")):
                         await self.start(d["text"], user=True, provider=self.cfg.provider, direct_voice=True, learn=learn,
                                          bar=d.get("source") in ("voice", "typed"), scoped=d.get("verify_targets") is True)
                     else:
@@ -881,9 +896,14 @@ class Session:
                                        error=r.get("error"), frontmost_app=self.state.get("frontmost_app"))
                         self.resolve(current, r)
             case "confirm.reply":
-                self.trace_bar("confirm.reply", confirm_id=d.get("confirm_id"), approved=d.get("approved"))
-                if d["confirm_id"] != getattr(self, "cmd_id", None):
-                    self.resolve(d["confirm_id"], d["approved"] is True)
+                key = d.get("confirm_id")
+                if isinstance(key, str) and key in self.confirmations_pending:
+                    approved = d.get("approved") is True and set(d) == {"confirm_id", "approved"}
+                    reason = d.get("reason")
+                    if not isinstance(reason, str) or reason not in recovery.CANCELLATIONS or d.get("approved") is not False:
+                        reason = False
+                    self.trace_bar("confirm.reply", confirm_id=key, approved=approved)
+                    self.resolve(key, approved or reason)
             case "computer.input.nack":
                 await self.stop(voice_pause=d.get("scope") == "voice")
                 if d.get("scope") == "escape":
@@ -989,7 +1009,7 @@ class Session:
             d["outcome"] = None
         return d
 
-    async def publish_tasks(self, completed=None, candidate=None):
+    async def publish_tasks(self, completed=None, candidate=None, handled=()):
         if self.ws is None:
             return
         # One connection per session: send each task once, then only when its
@@ -1006,6 +1026,8 @@ class Session:
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
                 data = self.describe(t)
+                if t.id == completed and handled and data["state"] == "done":
+                    data["handled_commands"] = handled
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -1151,6 +1173,9 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
+    def recovery_target(self):
+        return self.mode, self.target_app, self.capture_mode, self.state.get("frontmost_app")
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, direct_voice=False, bar=False, scoped=False, learn=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1159,6 +1184,30 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        request_title = text
+        pending, self.pending_recovery = self.pending_recovery, None
+        managed = (bar and direct_voice and user and self.owner and self.platform == "windows"
+                   and self.mode in ("background", "drive") and os.getenv("DEW_WINDOWS_HOST") == "1")
+        resume = None
+        if pending and managed and pending.task_id in self.asked:
+            resume = pending.answer(text, self.recovery_target(), time.monotonic())
+            if resume in ("stop", "expired", "unclear"):
+                t = self.tasks.add(request_title, activate=True)
+                self.user_tasks.add(t.id)
+                await self.publish_tasks()
+                if resume == "unclear":
+                    self.pending_recovery = replace(pending, task_id=t.id)
+                    self.asked.add(t.id)
+                    await self.emit("say", text=pending.question)
+                else:
+                    self.stopped.add(t.id)
+                    await self.emit("error", code="stopped", message="Recovery cancelled. No action repeated.")
+                self.tasks.done(t.id)
+                await self.publish_tasks(t.id)
+                await self.label("Listening")
+                return self.describe(t)
+            text = pending.title
+            learn = False
         action = everyday_action(text) if bar and self.terra_drive else None
         if scoped and bar and self.terra_drive:
             action, _ = bar_target(text)
@@ -1186,7 +1235,7 @@ class Session:
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
-                return self.start_instant(text, intent, mode, decider, user=user)
+                return self.start_instant(text, intent, mode, decider, user=user, bar=managed and self.terra_drive)
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1196,8 +1245,20 @@ class Session:
         self.mode = mode or self.mode
         try:
             b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+            b.managed = managed
+            if resume:
+                b.resume_task = pending.title
+                b.completed = list(pending.completed)
+                if resume == "skip":
+                    b.completed.append(pending.line)
+                elif pending.question == recovery.UNKNOWN:
+                    b.attempts = min(pending.attempts, recovery.LIMIT - 1)
+                b.hints.append("Continue only the unfinished task. Never repeat completed actions. "
+                               f"Completed commands: {b.completed!r}. "
+                               f"Last step {pending.line!r}: {resume}. Recheck the current target and approvals.")
             if direct_voice:
-                b.gate.confirmations = False
+                if os.getenv("DEW_WINDOWS_HOST") != "1":
+                    b.gate.confirmations = False
                 if bar:
                     b.cfg.terra_bar = True
                 if bar and self.terra_drive:
@@ -1205,7 +1266,7 @@ class Session:
         except Exception:
             self.mode = previous
             raise
-        t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        t = self.tasks.activate(key) if key else self.tasks.add(request_title, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
@@ -1306,7 +1367,7 @@ class Session:
                 self.planning = b
                 try:
                     if routine is None:
-                        result = await b.run(t.title)
+                        result = await b.run(getattr(b, "resume_task", None) or t.title)
                     else:
                         result = await routines.replay(b, routine)
                         if result is None:
@@ -1319,6 +1380,15 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            if getattr(b, "question", None) and result.status == "stopped" and result.summary == b.question[0] and not self.stopping:
+                question, line = b.question
+                self.pending_recovery = recovery.Pending(
+                    t.id, b.resume_task or t.title, b.failed_target, b.attempts, question, line,
+                    tuple(b.completed), time.monotonic() + 120)
+                result.status = "asked"
+                await self.emit("say", text=question)
+            if self.diagnostics and self.diagnostics.failed:
+                await self.label("Local diagnostics unavailable")
             if (learn and self.learning and routine is None and result.status == "done"
                     and t.id in self.user_tasks and t.id not in self.stopped and not self.stopping):
                 # A failed optional extraction must never fail the completed task.
@@ -1379,7 +1449,7 @@ class Session:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks(t.id, candidate)
+        await self.publish_tasks(t.id, candidate, getattr(b, "handled", ()))
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
@@ -1442,7 +1512,9 @@ class Session:
                     if intent.kind == "clarify":
                         raise instant.InstantError("Nothing changed. Which tab, window or Explorer item do you mean?")
                     b.gate.terra_request = t.title
-                    b.gate.bar_scope = bar_target(t.title)
+                    scope = bar_target(t.title)
+                    if scope[0] in ("window", "tab", "file"):
+                        b.gate.bar_scope = scope
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
@@ -1480,12 +1552,19 @@ class Session:
                         else "stopped"
                     )
                 )
-                if getattr(b.gate, "declined", False):
+                if bar and b.gate.ripple:
+                    code = b.gate.failure_code or ("protected" if recovery.classify(why, False, False) == "protected"
+                                                   else "target_changed")
+                    if self.diagnostics:
+                        self.diagnostics.record(intent.kind, self.mode, code, 0, b.correlation)
+                    await self.emit("error", code="instant", message=recovery.REASONS[code])
+                elif getattr(b.gate, "declined", False):
                     why = "target verification declined" if b.gate.bar_scope else "voice approval cancelled"
                 elif getattr(b.gate, "refusal", ""):
                     why = b.gate.refusal
-                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                if not (bar and b.gate.ripple):
+                    why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+                    await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
         except AgentActing as exc:
@@ -1752,6 +1831,7 @@ class Session:
         return self.job
 
     async def stop(self, notify=True, *, voice_pause=False):
+        self.pending_recovery = None
         self.stopping = True
         try:
             cancelled = []
@@ -1795,6 +1875,8 @@ class Session:
 
     async def close(self):
         async with AsyncExitStack() as cleanup:
+            if self.diagnostics:
+                cleanup.push_async_callback(self.diagnostics.close)
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)

@@ -10,16 +10,16 @@ use windows::core::{Interface, PWSTR};
 
 pub(super) const MESSAGE: u32 = WM_APP + 2;
 pub(super) struct View {
-    parent: HWND,
-    controller: ICoreWebView2Controller,
-    page: ICoreWebView2,
-    inbox: Rc<RefCell<Vec<Value>>>,
-    last: Value,
+    pub(super) parent: HWND,
+    pub(super) controller: ICoreWebView2Controller,
+    pub(super) page: ICoreWebView2,
+    pub(super) inbox: Rc<RefCell<Vec<Value>>>,
+    pub(super) last: Value,
     deadline: Instant,
-    ready: bool,
+    pub(super) ready: bool,
     revision: u64,
     size: (i32, i32),
-    boxes: Vec<[i32; 4]>,
+    pub(super) fitted: bool,
     drag: Option<POINT>,
 }
 
@@ -52,7 +52,31 @@ fn number(v: &Value, min: i32, max: i32) -> Option<i32> {
 }
 
 impl View {
+    pub(super) fn visible(&self, visible: bool) {
+        unsafe {
+            let _ = self.controller.SetIsVisible(visible);
+            if let Ok(page) = self.page.cast::<ICoreWebView2_19>() {
+                let _ = page.SetMemoryUsageTargetLevel(if visible {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                });
+            }
+            if let Ok(page) = self.page.cast::<ICoreWebView2_3>() {
+                if visible {
+                    let _ = page.Resume();
+                } else if self.ready {
+                    let _ = page.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+                }
+            }
+        }
+    }
+
     pub(super) fn open(hwnd: HWND) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::create(hwnd, false)
+    }
+
+    pub(super) fn create(hwnd: HWND, companion: bool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let profile = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local profile")?)
             .join("Dew/TerraWebView");
         let (tx, rx) = channel();
@@ -83,6 +107,7 @@ impl View {
             }),
         )?;
         let controller = rx.recv()?.ok_or("No WebView2 controller")?;
+        unsafe { controller.SetIsVisible(false)?; }
         let inbox = Rc::new(RefCell::new(Vec::new()));
         let queue = inbox.clone();
         unsafe {
@@ -113,7 +138,7 @@ impl View {
                         args.Uri(&mut uri)?;
                         let url = CoTaskMemPWSTR::from(uri).to_string();
                         args.SetCancel(
-                            !first.replace(false) || !(url == "about:blank" || url.starts_with("data:text/html")),
+                            !first.replace(false) || url != if companion { "https://dew.invalid/app.html" } else { "https://dew.invalid/Terra.html" },
                         )?;
                     }
                     Ok(())
@@ -151,11 +176,15 @@ impl View {
                 bottom: 200,
                 ..Default::default()
             })?;
-            controller.SetIsVisible(true)?;
-            let html =
-                include_str!("../../../terra/Terra.html").replace("/*DEW*/", include_str!("../../../terra/bar.js"));
-            page.NavigateToString(&HSTRING::from(html))?;
-            glass(hwnd, -1)?;
+            let exe = std::env::current_exe()?;
+            let dir = exe.parent().ok_or("Missing executable folder")?;
+            let folder = if cfg!(test) { dir.parent().unwrap_or(dir) } else { dir }.join("companion");
+            let file = if companion { "app.html" } else { "Terra.html" };
+            if !folder.join(file).is_file() { return Err("Missing Dew UI files".into()); }
+            page.cast::<ICoreWebView2_3>()?.SetVirtualHostNameToFolderMapping(
+                w!("dew.invalid"), &HSTRING::from(folder.as_os_str()), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY)?;
+            page.Navigate(&HSTRING::from(format!("https://dew.invalid/{file}")))?;
+            if companion { controller.SetIsVisible(true)?; } else { glass(hwnd, -1)?; }
             Ok(Self {
                 parent: hwnd,
                 controller,
@@ -166,7 +195,7 @@ impl View {
                 ready: false,
                 revision: 0,
                 size: (400, 200),
-                boxes: vec![],
+                fitted: false,
                 drag: None,
             })
         }
@@ -215,23 +244,13 @@ impl View {
                 ..Default::default()
             });
             let _ = self.controller.NotifyParentWindowPositionChanged();
-            if self.boxes.is_empty() {
-                return;
-            }
-            // Cut out the HTML margins so clicks reach the app behind Terra.
-            let region = CreateRectRgn(0, 0, 0, 0);
-            for (i, &[l, t, r, b]) in self.boxes.iter().enumerate() {
-                let radius = px(if i == 0 {
-                    8
-                } else if i == 1 {
-                    46
-                } else {
-                    26
-                });
-                let part = CreateRoundRectRgn(px(l), px(t), px(r) + 1, px(b) + 1, radius, radius);
-                CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
-                let _ = DeleteObject(part.into());
-            }
+            // Exclude transparent margins. Startup has no hit area until the first frame.
+            let region = if self.fitted {
+                let pad = px(12);
+                CreateRoundRectRgn(pad, pad, w - pad + 1, h - pad + 1, px(50), px(50))
+            } else {
+                CreateRectRgn(0, 0, 0, 0)
+            };
             if SetWindowRgn(hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
@@ -242,13 +261,12 @@ impl View {
 impl Bar {
     pub(super) fn sync_page(&mut self) {
         let Some(view) = &self.view else { return };
-        if view.boxes.is_empty() && Instant::now() > view.deadline {
+        if !view.fitted && Instant::now() > view.deadline {
             eprintln!("Terra page failed to start, using native bar");
-            self.view = None;
-            self.layout();
+            self.use_native();
             return;
         }
-        if !view.ready {
+        if !view.ready || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             return;
         }
         let idle = self.idle();
@@ -256,12 +274,14 @@ impl Bar {
         let speaking = self.playback.is_some();
         let scope = get(self.scope);
         let state = json!({
-            "account":self.account.display(),
+            "approval":self.approval.as_ref().map(|(id,_,active)| json!({"id":id,"active":active})),
+            "planners":self.planners.bar_state(), "account":self.account.display(), "transcript":self.transcript,"showTranscript":self.show_transcript,"sound":self.sound,"listening":pause,
             "status":get(self.status),"reply":get(self.reply),"draft":get(self.task),"revision":view.revision,
+            "speaking":self.playback.as_ref().is_some_and(|cancel| !cancel.load(Ordering::Acquire)),
             "idle":idle,"busy":self.job.is_some(),"expanded":self.expanded,"consent":self.consent.is_some(),
             "mode":self.mode,"target":scope.split_once('·').map_or(scope.as_str(),|(_,s)|s.trim()),"targetApp":self.app,
-            "cloud":self.cloud,"interrupt":self.interruptible,"settings":idle && self.job.is_none() && self.consent.is_none(),
-            "model":self.model,"toggle":idle||pause,"mic":(idle&&self.model.is_some())||pause||speaking,
+            "interrupt":self.interruptible.load(Ordering::Acquire),"settings":idle && self.job.is_none() && self.consent.is_none(),
+            "recognizers":self.recognizers,"model":self.model,"toggle":idle||pause,"mic":(idle&&self.model.is_some())||pause||speaking,
             "micLabel":if speaking{"Interrupt speech"}else if pause{"Pause microphone"}else{"Start microphone"}
         });
         let view = self.view.as_mut().unwrap();
@@ -272,8 +292,7 @@ impl Bar {
                     .PostWebMessageAsJson(&HSTRING::from(state.to_string()))
                     .is_err()
                 {
-                    self.view = None;
-                    self.layout();
+                    self.use_native();
                     return;
                 }
             }
@@ -288,34 +307,53 @@ impl Bar {
             let idle = self.idle();
             let Some(view) = &mut self.view else { return };
             let Some(action) = m[0].as_str() else { continue };
-            if matches!(action, "draft" | "send" | "mic" | "allow" | "account" | "notes")
+            if self.approval.is_some() && !matches!(action, "fit" | "stop" | "decision") { continue; }
+            if matches!(action, "decision" | "draft" | "send" | "mic" | "allow" | "account" | "notes")
                 && m.as_array().and_then(|v| v.last()).and_then(Value::as_u64) != Some(self.account.epoch)
             { continue; }
             let hwnd = self.hwnd;
             match action {
+                "decision" => {
+                    use runner::ApprovalInput::*;
+                    let Some((id, tx, _)) = &self.approval else { continue };
+                    if m[1] != *id { continue; }
+                    let decision = match m[2].as_str() {
+                        Some("deny") => Deny,
+                        Some("approve") => Approve,
+                        Some("mic") => Mic,
+                        _ => Cancel,
+                    };
+                    if matches!(decision, Approve | Mic) && (!m[3].is_boolean()
+                        || !super::super::monitor::physical_review(m[3] == true)) { continue; }
+                    let tx = tx.clone();
+                    let decision = if matches!(decision, Approve | Mic) && !self.restore_target(true) {
+                        Cancel
+                    } else { decision };
+                    if decision != Mic { self.close_approval(); }
+                    let _ = tx.send(decision);
+                }
                 "ready" => view.ready = true,
-                "notes" if self.expanded && self.consent.is_none() => self.account.notes(&m),
-                "account" if self.expanded && self.consent.is_none() => {
-                    let epoch = self.account.epoch;
-                    self.account.action(m[1].as_str().unwrap_or_default(), m[2].as_str().unwrap_or_default());
-                    if epoch != self.account.epoch { self.reset_chat(); }
+                "notes" if m[1]=="list" && self.expanded && self.consent.is_none() => self.account.notes(&m),
+                "notes" if matches!(m[1].as_str(),Some("approve"|"skip")) && self.expanded && self.consent.is_none() => self.account.notes(&m),
+                "test-model" if self.job.is_none() && self.consent.is_none() && m[5]==self.account.epoch =>
+                    self.planners.action(&m, self.loading.is_some() || self.playback.is_some()),
+                "cancel-test" if self.planners.in_bar && m[2]==self.account.epoch && m[1]==self.planners.revision =>
+                    self.planners.action(&json!(["cancel",""]), false),
+                "use" if !self.planners.busy() && self.job.is_none() && m[3]==self.account.epoch => self.planners.choose(&m),
+                "transcript" if m[1].is_boolean() => {
+                    self.show_transcript = m[1]==true;
+                    if !self.show_transcript { self.transcript.clear(); }
+                }
+                "hide" | "companion" => unsafe {
+                    let msg=if action=="hide"{host::TOGGLE}else{host::APP};
+                    let _=PostMessageW(Some(hwnd),msg,WPARAM(0),LPARAM(0));
                 }
                 "fit" => {
                     let (Some(w), Some(h)) = (number(&m[1], 80, 700), number(&m[2], 60, 8192)) else {
                         continue;
                     };
-                    let Ok(boxes) = serde_json::from_value::<Vec<[i32; 4]>>(m[3].clone()) else {
-                        continue;
-                    };
-                    if !(2..=3).contains(&boxes.len())
-                        || boxes
-                            .iter()
-                            .any(|&[l, t, r, b]| l < 0 || t < 0 || l >= r || t >= b || r > w + 1 || b > 8192)
-                    {
-                        continue;
-                    }
                     view.size = (w, h);
-                    view.boxes = boxes;
+                    view.fitted = true;
                     self.layout();
                 }
                 "drag" => unsafe {
@@ -382,12 +420,12 @@ impl Bar {
                         self.selection_changed(before);
                     }
                 },
-                "model" | "cloud" | "interrupt" if self.idle() && self.job.is_none() && self.consent.is_none() => {
+                "interrupt" if m[1].is_boolean()=>self.interruptible.store(m[1]==true,Ordering::Release),
+                "model" if !self.planners.busy() && self.idle() && self.job.is_none() && self.consent.is_none() => {
                     match (action, &m[1]) {
+                        ("model", Value::String(name)) if name.is_empty() => self.keyboard(),
                         ("model", Value::String(name)) if name == "turbo" => self.load_model("turbo"),
                         ("model", Value::String(name)) if name == "shunya" => self.load_model("shunya"),
-                        ("cloud", Value::Bool(on)) => self.set_cloud(*on),
-                        ("interrupt", Value::Bool(on)) => self.interruptible = *on,
                         _ => {}
                     }
                 }
@@ -406,13 +444,17 @@ fn terra_bridge() {
         let mut bar = Bar::new(hwnd).unwrap();
         bar.account = super::super::memory::fixture("bridge");
         assert_eq!(bar.mode, 3);
+        bar.layout(); // A companion setting can change before the first toggle.
         bar.view = Some(View::open(hwnd).unwrap());
+        bar.view.as_ref().unwrap().visible(true);
         bar.model = Some("turbo");
         set(bar.status, "Ready");
         bar.layout();
         BAR.with(|slot| *slot.borrow_mut() = Some(bar));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let wait = |condition: fn(&Bar) -> bool| {
+        let mut step = 0;
+        let mut wait = |condition: fn(&Bar) -> bool| {
+            step += 1;
             let start = Instant::now();
             loop {
                 let mut msg = MSG::default();
@@ -422,7 +464,7 @@ fn terra_bridge() {
                 if BAR.with(|s| condition(s.borrow().as_ref().unwrap())) {
                     break;
                 }
-                assert!(start.elapsed() < Duration::from_secs(6), "bridge timeout");
+                assert!(start.elapsed() < Duration::from_secs(6), "bridge timeout at step {step}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -433,78 +475,133 @@ fn terra_bridge() {
                 page.ExecuteScript(&HSTRING::from(code), None).unwrap();
             })
         };
-        wait(|b| b.view.as_ref().unwrap().boxes.len() == 2);
-        js("document.getElementById('expand').click()");
-        wait(|b| b.expanded && b.view.as_ref().unwrap().size.0 > 330);
-        js("const m=document.getElementById('mode');m.value='0';m.dispatchEvent(new Event('change'))");
-        wait(|b| b.mode == 0);
-        js("if(!document.getElementById('target').disabled && getComputedStyle(document.getElementById('mode')).backgroundColor===getComputedStyle(document.getElementById('model')).backgroundColor){const m=document.getElementById('mode');m.value='3';m.dispatchEvent(new Event('change'))}");
-        wait(|b| b.mode == 3 && b.expanded);
-        js(
-            "document.getElementById('gear').click(); document.getElementById('theme').click(); if(document.getElementById('target').disabled && document.getElementById('mode').value==='3' && document.getElementById('model').value==='turbo' && document.documentElement.classList.contains('dark')===document.getElementById('theme').checked) document.getElementById('interrupt').click()",
-        );
-        wait(|b| !b.interruptible && b.view.as_ref().unwrap().size.1 > 310);
-        SetTimer(Some(hwnd), 1, 50, None);
-        // Drive each step only after the page has rendered the native reply.
-        js(r#"(()=>{
-            const el=id=>document.getElementById(id), submit=el('accountSubmit');
-            document.querySelector('#memory summary').click();
-            el('email').value='a@example.invalid';
-            chrome.webview.addEventListener('message',function step({data:{account:a}}){
-                if(!a||a.pending)return;
-                if(a.code && submit.textContent==='Verify code'){
-                    el('draft').value='guest draft';
-                    el('draft').dispatchEvent(new Event('input'));
-                    el('otp').value='123456';
-                    submit.click();
-                }else if(a.epoch===1 && !el('otp').value && !el('draft').value &&
-                         el('accountStatus').textContent.includes('a@example.invalid') &&
-                         document.querySelector('#noteList textarea')?.value==='Keep replies short.' &&
-                         el('shortNote').hidden && a.proposal && !el('noteApproval').hidden &&
-                         el('approvalText').textContent==='I have asthma' && el('approvalInfo').textContent.includes('Supabase')){
-                    el('approveNote').click();
-                }else if(a.justSaved && !el('memorySaved').hidden &&
-                         el('memorySaved').textContent.includes('Memory saved')){
-                    chrome.webview.removeEventListener('message',step);
-                    submit.click();
-                }
-            });
-            submit.click();
-        })()"#);
-        wait(|b| b.account.epoch==1 && b.account.display()["saving"]==false);
-        BAR.with(|s| {
-            let mut slot=s.borrow_mut();
-            let bar=slot.as_mut().unwrap();
-            let (tx,_rx)=std::sync::mpsc::channel();
-            bar.account.recall("I have asthma".into(),tx);
-            // Wait in the test while the synthetic lookup runs.
-            let start=Instant::now();
-            while bar.account.display()["saving"]==true {
-                bar.account.poll();
-                assert!(start.elapsed()<Duration::from_secs(2));
-                std::thread::yield_now();
+        let when = |condition: &str, code: &str| {
+            js(&format!("(function ready(){{if({condition}){{{code}}}else setTimeout(ready,16)}})()"));
+        };
+        wait(|b| b.view.as_ref().unwrap().fitted);
+        BAR.with(|slot| {
+            let slot = slot.borrow();
+            let b = slot.as_ref().unwrap();
+            for child in [b.mic, b.status, b.scope, b.models, b.expand, b.stop, b.task, b.send, b.reply] {
+                assert!(!windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(child).as_bool());
+                assert!(!IsWindowVisible(child).as_bool(), "native control overlapping Ripple");
             }
-            assert!(bar.account.propose(freefall_client_core::protocol::MemoryProposed {
-                project_name:None,task_id:1,proposal_id:"a".repeat(32),kind:"fact".into(),topic_key:"health".into(),
-                body:"I have asthma".into(),sensitive:true
-            }));
-            bar.sync_page();
         });
-        wait(|b| b.account.epoch == 2 && b.account.display()["email"].is_null() && get(b.task).is_empty());
-        js("chrome.webview.postMessage(['draft','stale',99,1]);document.getElementById('memory').open=false");
-        js(
-            "const source=document.getElementById('source'); source.value='Cloud'; source.dispatchEvent(new Event('change'))",
+        let expand = BAR.with(|s| s.borrow().as_ref().unwrap().expand);
+        SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(EXPAND)), Some(LPARAM(expand.0 as isize)));
+        assert!(BAR.with(|s| !s.borrow().as_ref().unwrap().expanded));
+        js("document.getElementById('expand').click()");
+        wait(|b| b.expanded && b.view.as_ref().unwrap().size.1 > 130);
+        js("document.getElementById('gear').click();const modeSelect=document.getElementById('mode');modeSelect.value='0';modeSelect.dispatchEvent(new Event('change'))");
+        wait(|b| b.mode == 0);
+        when(
+            "!document.getElementById('target').disabled && modeSelect.value==='0'",
+            "modeSelect.value='3';modeSelect.dispatchEvent(new Event('change'))",
         );
-        wait(|b| b.cloud);
+        wait(|b| b.mode == 3 && b.expanded);
+        when(
+            "document.getElementById('target').disabled && modeSelect.value==='3' && document.getElementById('model').value==='turbo'",
+            "const t=document.getElementById('theme'); t.click(); if(document.documentElement.classList.contains('dark')===t.checked) document.getElementById('interrupt').click()",
+        );
+        wait(|b| !b.interruptible.load(Ordering::Acquire) && b.view.as_ref().unwrap().size.1 > 310);
+        SetTimer(Some(hwnd), 1, 50, None);
+        js("document.getElementById('showTranscript').click();chrome.webview.postMessage(['cloud',true,0]);chrome.webview.postMessage(['draft','stale',99,1])");
+        wait(|b| !b.show_transcript);
         assert!(BAR.with(|s| get(s.borrow().as_ref().unwrap().task).is_empty()));
-        js("source.value='Local';source.dispatchEvent(new Event('change'));document.getElementById('gear').click()");
-        wait(|b| !b.cloud && b.view.as_ref().unwrap().size.1 < 310);
+        js("document.getElementById('gear').click()");
+        wait(|b| b.view.as_ref().unwrap().size.1 < 310);
         js("document.getElementById('size').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}))");
-        wait(|b| b.view.as_ref().unwrap().size.0 > 360);
-        js(
-            "let field=document.getElementById('draft');field.value='test draft';field.dispatchEvent(new Event('input'));document.getElementById('expand').click()",
-        );
+        wait(|b| b.view.as_ref().unwrap().size.0 == 434);
+        // A second WebView must receive just the activity signal, even with a nonempty draft.
+        let dashboard = View::create(hwnd, true).unwrap();
+        let until = Instant::now() + Duration::from_secs(6);
+        let received = |tag: &str| {
+            while !dashboard.inbox.borrow().iter().any(|m| m[0] == tag) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                assert!(Instant::now() < until, "missing dashboard message {tag}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        received("ready");
+        dashboard.page.ExecuteScript(&HSTRING::from(
+            "window.probe=new BroadcastChannel('dew-mascot');probe.onmessage=e=>chrome.webview.postMessage(['signal',e.data]);chrome.webview.postMessage(['armed'])"
+        ), None).unwrap();
+        received("armed");
+        js("let field=document.getElementById('draft');field.value='test draft';field.dispatchEvent(new Event('input'));document.getElementById('expand').click()");
+        received("signal");
+        assert!(dashboard.inbox.borrow().iter().any(|m| *m == json!(["signal", "typing"])));
+        drop(dashboard);
         wait(|b| !b.expanded && get(b.task) == "test draft");
+        let (updates, events) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        BAR.with(|s| {
+            let mut slot = s.borrow_mut();
+            let b = slot.as_mut().unwrap();
+            b.job = Some((stop.clone(), events, std::thread::spawn(|| {})));
+        });
+        let event = |update, expected: &str| {
+            updates.send(update).unwrap();
+            BAR.with(|s| {
+                let mut slot = s.borrow_mut();
+                let b = slot.as_mut().unwrap();
+                b.tick();
+                b.sync_page();
+                assert_eq!(b.view.as_ref().unwrap().last["status"], expected);
+                assert_eq!(b.view.as_ref().unwrap().last["speaking"], expected == "Speaking");
+                assert!(!IsWindowVisible(b.stop).as_bool());
+            });
+        };
+        use FrontendEvent as E;
+        use Update::Event;
+        event(Event(E::Preparing), "Starting mic");
+        let (pause, paused) = channel();
+        BAR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let bar = slot.as_mut().unwrap();
+            set(bar.reply, "Last reply");
+            bar.finished_reply = true;
+        });
+        event(Event(E::Listening(pause)), "Listening");
+        assert_eq!(BAR.with(|s| get(s.borrow().as_ref().unwrap().reply)), "Last reply");
+        event(Event(E::VoiceActivity(true)), "Hearing you");
+        assert!(BAR.with(|s| get(s.borrow().as_ref().unwrap().reply).is_empty()));
+        event(Event(E::Transcript("private".into())), "Hearing you");
+        assert!(BAR.with(|s| s.borrow().as_ref().unwrap().transcript.is_empty()));
+        when("document.getElementById('status').textContent==='Hearing you' && document.getElementById('mascot').src.endsWith(matchMedia('(prefers-reduced-motion: reduce)').matches?'hearing-still.webp':'hearing.webp') && document.getElementById('mascot').naturalWidth>0", "document.getElementById('talk').click()");
+        wait(|b| b.pause.is_none());
+        paused.recv().unwrap();
+        event(Event(E::Paused(channel().0)), "Paused");
+        BAR.with(|s| s.borrow_mut().as_mut().unwrap().follow = None);
+        event(Event(E::Working), "Working");
+        event(Event(E::Progress("Trying another approach (2/3)".into())), "Trying another approach (2/3)");
+        event(Event(E::Progress("Checking what changed".into())), "Checking what changed");
+        event(Event(E::Progress("Thinking".into())), "Thinking");
+        let playback = Arc::new(AtomicBool::new(false));
+        event(Update::Speaking(playback.clone()), "Speaking");
+        event(Update::Silent, "Thinking");
+        event(Update::Speaking(playback.clone()), "Speaking");
+        when(
+            "document.getElementById('mascot').getAttribute('src') === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'media/speaking-still.webp' : 'media/speaking.webp') && document.getElementById('mascot').complete && document.getElementById('mascot').naturalWidth > 0",
+            "document.getElementById('talk').click()",
+        );
+        wait(|b| get(b.status) == "Interrupted" && b.view.as_ref().unwrap().last["speaking"] == false);
+        assert!(playback.load(Ordering::Acquire) && !stop.load(Ordering::Acquire));
+        event(Update::Silent, "Thinking");
+        event(Event(E::FollowUp(channel().0)), "Your turn");
+        event(Update::NeedsReply, "Your turn");
+        event(Event(E::FollowUp(channel().0)), "Reply needed");
+        event(Event(E::Progress("Done".into())), "Done");
+        event(Event(E::Progress("Blocked".into())), "Blocked");
+        let (choice, decisions) = channel();
+        event(Event(E::Approval("test".into(), "Send to fixture?".into(), false, choice)), "Approve action?");
+        when("document.getElementById('allow').textContent==='Approve once' && !document.getElementById('review').hidden",
+             "document.getElementById('allow').click();chrome.webview.postMessage(['decision','test','approve',false,0]);chrome.webview.postMessage(['decision','stale','deny',false,0]);chrome.webview.postMessage(['decision','test','deny',false,0])");
+        wait(|b| b.approval.is_none());
+        assert_eq!(decisions.try_recv().unwrap(), runner::ApprovalInput::Deny);
+        assert!(decisions.try_recv().is_err());
         let (tx, rx) = channel();
         BAR.with(|s| {
             let mut slot = s.borrow_mut();
@@ -513,10 +610,45 @@ fn terra_bridge() {
             bar.notice("Share with the planner?");
             bar.sync_page();
         });
-        wait(|b| b.view.as_ref().unwrap().boxes.len() == 3);
-        js("document.getElementById('stop').click()");
+        wait(|b| b.view.as_ref().unwrap().last["consent"] == true);
+        when("!document.getElementById('review').hidden", "document.getElementById('decline').click()");
         wait(|b| b.consent.is_none());
         assert!(!rx.recv().unwrap());
+        assert!(stop.load(Ordering::Acquire));
+        event(Update::Finished(Ok(())), "Stopped");
+        BAR.with(|s| {
+            let mut slot = s.borrow_mut();
+            let b = slot.as_mut().unwrap();
+            let (tx, events) = channel();
+            b.job = Some((Arc::new(AtomicBool::new(false)), events, std::thread::spawn(|| {})));
+            b.blocked = false;
+            tx.send(Update::Finished(Err("Fixture error".into()))).unwrap();
+            b.tick();
+            assert_eq!(get(b.status), "Error");
+            assert_eq!(get(b.reply), "Fixture error");
+            let (tx, events) = channel();
+            let (answer, decision) = channel();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let interrupted = Arc::new(AtomicBool::new(false));
+            b.job = Some((stopped.clone(), events, std::thread::spawn(|| {})));
+            tx.send(Update::Speaking(interrupted.clone())).unwrap();
+            tx.send(Update::Consent("Review request".into(), answer)).unwrap();
+            b.tick();
+            let view = b.view.as_mut().unwrap();
+            view.fitted = false;
+            view.deadline = Instant::now() - Duration::from_secs(1);
+            b.sync_page();
+            assert!(b.native && b.view.is_none() && IsWindowVisible(b.mic).as_bool());
+            assert_eq!(get(b.task), "test draft");
+            assert!(get(b.reply).contains("Review request"));
+            assert!(IsWindowVisible(b.stop).as_bool() && IsWindowVisible(b.send).as_bool());
+            assert!(b.consent.is_some() && !stopped.load(Ordering::Acquire));
+            b.cancel();
+            assert!(!decision.recv().unwrap());
+            assert!(stopped.load(Ordering::Acquire) && interrupted.load(Ordering::Acquire));
+            tx.send(Update::Finished(Ok(()))).unwrap();
+            b.tick();
+        });
         BAR.with(|s| s.borrow_mut().take());
         DestroyWindow(hwnd).unwrap();
     }

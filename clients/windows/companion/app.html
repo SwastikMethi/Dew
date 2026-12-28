@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#e3f4ff">
+<title>Dew for Windows</title>
+<link rel="icon" href="./media/dew.png">
+<link rel="preload" as="font" href="./media/bold.woff" type="font/woff" crossorigin>
+<link rel="preload" as="image" href="./media/day.webp">
+<link rel="stylesheet" href="./desktop.css">
+<link rel="stylesheet" href="./companion.css">
+<style>
+#shell{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;border-radius:0;transform:none}
+#chrome{cursor:default}
+.setting .label{overflow-wrap:anywhere}
+#sheet input,#sheet textarea{width:100%;padding:12px;border:1px solid #b6cde3;border-radius:12px;font:inherit}
+</style>
+</head>
+<body>
+<div class="wallpaper"></div>
+<div id="shell">
+ <header id="chrome">
+  <button class="icon-only" id="navOpen" data-do="menu" aria-label="Navigation"></button>
+  <button class="brand" data-do="go" data-id="home" aria-label="Dew home"><span class="mark"></span>Dew</button>
+ </header>
+ <div id="frame">
+  <nav id="rail" aria-label="Dew"></nav>
+  <button id="scrim" data-do="menu" aria-label="Close navigation"></button>
+  <main id="view" tabindex="-1"></main>
+ </div>
+</div>
+<dialog id="sheet" aria-labelledby="modalTitle"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="parking" hidden><button id="waterDew" aria-label="Say hi to Dew"><span class="figure"></span></button></div>
+<script src="./icons.js"></script>
+<script src="./controls.js"></script>
+<script src="./dew3d.js"></script>
+<script src="./app.js"></script>
+<script src="./demo.js"></script>
+<script src="./views.js"></script>
+<script src="./events.js"></script>
+</body>
+</html>
