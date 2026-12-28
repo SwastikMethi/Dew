@@ -16,7 +16,7 @@ def test_dew_pages_point_to_source_and_support():
         assert f"{REPO}/issues" in text, page
         assert "/releases/" not in text and "install.sh" not in text, page
         if page.parent != SITE:
-            assert 'content="noindex"' in text and "Freefall archive" in text, page
+            assert 'content="noindex"' in text and "Dew archive" in text, page
 
 
 def test_readme_links_to_the_reveal_and_windows_guide():

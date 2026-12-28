@@ -54,14 +54,14 @@ extension OnboardingView {
     /// speech to text and the safety check still go to that company.
     static let demoLine = "Demo runs on this Mac and never acts. It shows a plan and where it would act. Pick a real model to get work done."
 
-    static let firstLookHint = "A dry run with no model, no key and no permission: Freefall turns the words into a "
+    static let firstLookHint = "A dry run with no model, no key and no permission: Dew turns the words into a "
         + "scroll and shows it. Nothing moves, nothing is captured and nothing leaves this Mac."
 
     /// What the first look did, in one line; nil before it ran.
     var firstLookLine: String? {
         switch state.firstLookState {
         case .idle: return nil
-        case .running: return state.brainNote ?? "Starting Freefall on this Mac"
+        case .running: return state.brainNote ?? "Starting Dew on this Mac"
         case .done:
             let time = state.firstLookMS.map { " in \($0) ms" } ?? ""
             return "Done\(time): \u{201C}\(AppState.instantDemoText)\u{201D} became a scroll, with no model. Dry run, nothing moved."
@@ -148,7 +148,7 @@ extension OnboardingView {
                     ChatGPTSignInControls(state: state)
                 }
             }
-            Text("Freefall only asks each tool whether it is signed in. It never opens their sign-in files.")
+            Text("Dew only asks each tool whether it is signed in. It never opens their sign-in files.")
                 .font(.caption).foregroundStyle(OB.ink2)
         }
     }

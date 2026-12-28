@@ -281,7 +281,7 @@ import Testing
         let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw)
         #expect(f == .excludeApp(except: draw))
         #expect(f.shows(41, isOurs: true) && f.shows(42, isOurs: true))
-        #expect(!f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of Freefall stays out
+        #expect(!f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of Dew stays out
     }
 
     @Test func hidingThemKeepsThemOutOfEveryFrame() {

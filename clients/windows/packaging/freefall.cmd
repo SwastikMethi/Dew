@@ -5,11 +5,11 @@ rem Windows client in Preview unless Drive is explicitly selected.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem freefall-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
-title Freefall
+title Dew
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
 
-echo Windows preview: Freefall plans each task and shows what it would do.
+echo Windows preview: Dew plans each task and shows what it would do.
 echo Preview does not click or type. Drive shares the primary screen and controls input across apps.
 echo.
 
@@ -47,47 +47,47 @@ rem Mac app). The check below waits for that proof, not for any reply.
 for /f "delims=" %%t in ('call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"') do set "FREEFALL_OWNER_TOKEN=%%t"
 if not defined FREEFALL_OWNER_TOKEN goto no_token
 set "FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session"
-echo Starting the Freefall brain in its own window...
+echo Starting the Dew brain in its own window...
 rem --only-named-hosted: a key in the environment alone never picks a hosted
 rem safety checker or speech-to-text (as the client's own brain start).
-start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted
+start "Dew brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted
 for /l %%i in (1,1,60) do (
   timeout /t 1 /nobreak >nul
   "%CLIENT%" --fake >nul 2>&1 && goto ready
 )
-echo The brain did not answer within a minute. Open the "Freefall brain"
+echo The brain did not answer within a minute. Open the "Dew brain"
 echo window on the taskbar to see why.
 pause
 exit /b 1
 
 :other_freefall
-echo Freefall is already running: its brain serves only the Freefall that
-echo started it. Close the "Freefall brain" window on the taskbar (and the
-echo other Freefall window), then start Freefall again.
+echo Dew is already running: its brain serves only the Dew that
+echo started it. Close the "Dew brain" window on the taskbar (and the
+echo other Dew window), then start Dew again.
 goto stop
 
 :no_token
-echo Freefall cannot start its brain: the bundled Python made no owner token:
+echo Dew cannot start its brain: the bundled Python made no owner token:
 echo   "%MISSING%"
-echo Reinstall Freefall to put it back.
+echo Reinstall Dew to put it back.
 goto stop
 
 :no_client
-echo Freefall cannot start: the Windows client is missing:
+echo Dew cannot start: the Windows client is missing:
 echo   "%CLIENT%"
-echo Reinstall Freefall to put it back.
+echo Reinstall Dew to put it back.
 goto stop
 
 :client_failed
-echo Freefall cannot start: the Windows client exited with code %CODE%:
+echo Dew cannot start: the Windows client exited with code %CODE%:
 echo   "%CLIENT%"
-echo Run that file in a terminal to see the error, or reinstall Freefall.
+echo Run that file in a terminal to see the error, or reinstall Dew.
 goto stop
 
 :missing
-echo Freefall cannot start its brain: this file is missing:
+echo Dew cannot start its brain: this file is missing:
 echo   "%MISSING%"
-echo Reinstall Freefall to put it back.
+echo Reinstall Dew to put it back.
 goto stop
 
 :stop
@@ -95,7 +95,7 @@ pause
 exit /b 1
 
 :ready
-echo Freefall is ready. Esc twice stops a task.
+echo Dew is ready. Esc twice stops a task.
 echo The brain keeps running in its own window; close that window to stop it.
 echo.
 
@@ -108,7 +108,7 @@ set "TERRA_BRAIN=ws://127.0.0.1:18765/v1/session"
 set "TERRA_CLIENT=%CLIENT%"
 set "FREEFALL_FOLLOW_UP=1"
 :menu
-echo Freefall is ready.
+echo Dew is ready.
 echo Preview, Guide and Background share the selected app with the configured planner.
 echo Drive shares the primary screen and foreground controls with the planner and uses real input across apps.
 if "%FREEFALL_TERRA_PORTABLE%"=="1" echo Planner: GPT-6.1 Terra via ChatGPT. Websites need an address, e.g. open youtube.com.

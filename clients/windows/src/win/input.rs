@@ -576,7 +576,7 @@ impl Input for WinInput {
                 return false;
             };
             let prompt: Prompt = std::mem::transmute(proc);
-            prompt(0, PCWSTR(message.as_ptr()), w!("Freefall"), flags.0, 0, 55_000) == IDYES.0
+            prompt(0, PCWSTR(message.as_ptr()), w!("Dew"), flags.0, 0, 55_000) == IDYES.0
         }
     }
 

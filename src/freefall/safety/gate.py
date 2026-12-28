@@ -2,7 +2,7 @@
 
 Order of checks:
 1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`,
-   a typed Freefall agent with its checks off). Typing a Freefall command
+   a typed Dew agent with its checks off). Typing a Dew command
    that starts an agent asks.
 2. Always-confirm rules (key combos that delete files, quit an app or close
    a window or tab, send shortcuts, typed text with a line break: it presses Return mid-text, which can send
@@ -801,7 +801,7 @@ _CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
 
 
 def starts_freefall_agent(text: str) -> str | None:
-    """'deny' when the text runs a Freefall agent with its checks off,
+    """'deny' when the text runs a Dew agent with its checks off,
     'confirm' when it runs one at all, else None."""
     found = None
     for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, normalize_for_deny(text))):
@@ -2089,13 +2089,13 @@ class SafetyGate:
             return Verdict("deny", "dangerous shell text")
         agent = starts_freefall_agent(text)
         if agent == "deny":
-            return Verdict("deny", "starts another Freefall agent with its checks off")
+            return Verdict("deny", "starts another Dew agent with its checks off")
         # After the agent deny: "sc stop WinDefend && freefall run
         # --yes-live x" is refused, not asked.
         if self.platform == "windows" and windows_asks(text):
             return Verdict("confirm", DEFENDER_REASON)
         if agent == "confirm":
-            return Verdict("confirm", "starts another Freefall agent")
+            return Verdict("confirm", "starts another Dew agent")
         # A $'...' anywhere whose escape spells a letter or digit, as in
         # $'\x73'udo, asks, whatever the quoting around it. It catches what
         # the readings above may miss when escape codes spell the command;

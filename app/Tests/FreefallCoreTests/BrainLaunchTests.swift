@@ -151,9 +151,9 @@ import Testing
 
     @Test func aDamagedBundledBrainAsksForAFreshDownload() {
         let tail = "ModuleNotFoundError: No module named 'websockets'"
-        #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains("Download Freefall again"))
+        #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains("Download Dew again"))
         #expect(BrainLaunch.explain(logTail: "dyld: Library not loaded: @executable_path/../lib/libpython3.13.dylib",
-                                    port: 8765, bundled: true).contains("Download Freefall again"))
+                                    port: 8765, bundled: true).contains("Download Dew again"))
         #expect(BrainLaunch.explain(logTail: tail, port: 8765).contains("make app"))  // source builds keep their fix
         #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765, bundled: true).hasPrefix("Port 8765"))
     }

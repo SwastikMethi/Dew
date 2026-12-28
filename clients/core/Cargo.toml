@@ -1,6 +1,6 @@
 [package]
 name = "freefall-client-core"
-description = "Shared core of the Freefall Windows and Linux clients: protocol, session, safety, privacy filters, fakes"
+description = "Shared core of the Dew Windows and Linux clients: protocol, session, safety, privacy filters, fakes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

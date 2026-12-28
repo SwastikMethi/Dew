@@ -1,6 +1,6 @@
 [package]
 name = "freefall-gate"
-description = "Freefall brain safety gate in Rust: deny text and key-combination rules, verdict for verdict with the Python gate"
+description = "Dew brain safety gate in Rust: deny text and key-combination rules, verdict for verdict with the Python gate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

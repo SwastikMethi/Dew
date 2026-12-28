@@ -198,7 +198,7 @@ def test_failed_cli_open_cannot_type_in_the_previous_app():
     assert backend.posted == []
     assert result.status == "stopped" and "open" in result.summary
     assert [t.command for t in result.timings] == ['open "Example"']
-    assert "needs the Freefall app client" in result.timings[0].extra["error"]
+    assert "needs the Dew app client" in result.timings[0].extra["error"]
 
 
 def test_declined_step_does_not_run_following_keys_or_retry():

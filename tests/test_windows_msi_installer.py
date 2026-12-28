@@ -5,7 +5,7 @@ to Program Files and added bin\\ to PATH, so to a new user it looked like
 nothing happened. The installer now shows the license, its progress and a
 last page that names the install folder; a Start menu entry starts the brain
 and asks for tasks through a cmd launcher (no new program); and Apps and
-features lists Freefall. The CI and release msi jobs install the built MSI,
+features lists Dew. The CI and release msi jobs install the built MSI,
 check all of that and remove it (check-msi.ps1). These tests read the files;
 the MSI is built and installed on Windows in CI.
 """
@@ -218,7 +218,7 @@ def test_the_launcher_starts_the_brain_once_and_defaults_to_preview():
     # Says plainly, before anything, that the Windows preview does not act yet.
     notice = START.index("Preview does not click or type.")
     assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
-    assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
+    assert 'start "Dew brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
     assert 'set "TERRA_MODE=dry-run"' in body
     assert 'set "TERRA_MODE=drive"' in body and 'if errorlevel 4 goto drive' in body
     assert '"%TERRA_CLIENT%" --settings' in body and "-I -B -m freefall.windows_launcher" in body
@@ -248,7 +248,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     and task prompt replaced, so nothing waits, opens or listens."""
     script = START.replace(r"bin\freefall-windows.exe", r"bin\freefall-windows.cmd")
     script = script.replace('"%CLIENT%" --fake', 'call "%CLIENT%" --fake')
-    script = script.replace('start "Freefall brain" /min "%HERE%', 'call "%HERE%')
+    script = script.replace('start "Dew brain" /min "%HERE%', 'call "%HERE%')
     script = script.replace(':menu', "echo TASK-PROMPT& exit /b 0")
     # The owner token comes from the bundled Python; the stand-in prints a fixed one.
     token_call = 'call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"'
@@ -290,7 +290,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
 
     def stopped(result, *named):
         code, out, _, started = result
-        assert code == 1 and "Freefall is ready" not in out and "TASK-PROMPT" not in out and not started, out
+        assert code == 1 and "Dew is ready" not in out and "TASK-PROMPT" not in out and not started, out
         for text in named:
             assert text in out, (text, out)
 
@@ -300,7 +300,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     stopped(run([-1073741515]), "code -1073741515:", client)
     # Another Freefall's brain answers and serves only its own Freefall (exit 3):
     # say so at once instead of starting a brain that cannot get the port.
-    stopped(run([3]), "Freefall is already running", '"Freefall brain" window')
+    stopped(run([3]), "Dew is already running", '"Dew brain" window')
     # An ERRORLEVEL variable in the environment must not stand in for the code.
     stopped(run([2], env={"ERRORLEVEL": "0"}), "code 2:", client)
     # A token left in the environment is cleared: only the fresh one reaches the brain.
@@ -311,11 +311,11 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     # Unchanged: a brain that answers is reused without its files; one that
     # starts is waited for, through a crash on a retry; 61 probes then stop.
     code, out, probes, started = run([0], brain=False, python=False)
-    assert code == 0 and "Freefall is ready" in out and "TASK-PROMPT" in out and probes == 1 and not started
+    assert code == 0 and "Dew is ready" in out and "TASK-PROMPT" in out and probes == 1 and not started
     code, out, probes, started = run([1, -1073741819])
-    assert code == 0 and "Freefall is ready" in out and probes == 3 and started
+    assert code == 0 and "Dew is ready" in out and probes == 3 and started
     code, out, probes, started = run([], default=1)
-    assert code == 1 and "within a minute" in out and "Freefall is ready" not in out and probes == 61 and started
+    assert code == 1 and "within a minute" in out and "Dew is ready" not in out and probes == 61 and started
 
 
 def test_ci_and_release_install_check_and_remove_the_msi():

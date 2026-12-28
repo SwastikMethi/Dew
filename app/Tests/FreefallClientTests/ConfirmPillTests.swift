@@ -41,7 +41,7 @@ import FreefallCore
     }
 
     @Test func inputFreefallPostedNeverApproves() {
-        for reason in ["the event was posted by Freefall", "Freefall was posting input"] {
+        for reason in ["the event was posted by Dew", "Dew was posting input"] {
             let (m, b) = model()
             b.t = 105
             b.injected = reason
@@ -132,7 +132,7 @@ import FreefallCore
         for (type, event) in [(NSEvent.EventType.keyDown, key), (.leftMouseDown, click)] {
             #expect(!OverlayPanel.dropsInjected(type, event), "a user's \(type) goes through")
             event.setIntegerValueField(.eventSourceUserData, value: Freefall.eventTag)
-            #expect(OverlayPanel.dropsInjected(type, event), "Freefall's own \(type) is dropped")
+            #expect(OverlayPanel.dropsInjected(type, event), "Dew's own \(type) is dropped")
         }
         for type in [NSEvent.EventType.keyUp, .leftMouseUp, .rightMouseDown, .otherMouseUp, .flagsChanged] {
             #expect(OverlayPanel.dropsInjected(type, key))

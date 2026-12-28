@@ -17,5 +17,5 @@ fn a_run_without_text_builds_no_screen_backend() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("cannot reach the brain"), "{stderr}");
-    assert!(!stderr.contains("Freefall is sharing"), "{stderr}");
+    assert!(!stderr.contains("Dew is sharing"), "{stderr}");
 }

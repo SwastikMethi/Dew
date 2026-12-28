@@ -295,7 +295,7 @@ class Bench:
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
             )
-        raise RuntimeError(f"freefall did not connect or send frames (see {log_path})")
+        raise RuntimeError(f"Dew did not connect or send frames (see {log_path})")
 
     async def stream_audio(self, s, pcm: bytes, rate: int, *, tail_s: float, stop: asyncio.Event) -> None:
         """Send the WAV in 40 ms chunks at real-time pace, then silence."""

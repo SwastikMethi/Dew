@@ -1,6 +1,6 @@
 [package]
 name = "freefall-windows"
-description = "Freefall client for Windows"
+description = "Dew client for Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

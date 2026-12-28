@@ -22,7 +22,7 @@ import Testing
             #expect(ControlPermission.name(version) == "System & App Protection Override")
             let note = ControlPermission.note(version) ?? ""
             #expect(note.contains("System & App Protection Override"))
-            #expect(note.contains("choose only the apps Freefall may control"))
+            #expect(note.contains("choose only the apps Dew may control"))
             #expect(note.contains("instead of Bypass System Protections"))
         }
     }

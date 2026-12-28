@@ -150,7 +150,7 @@ pub fn publish_frame<T>(latest: &Mutex<Option<T>>, frame: T, ready: &mpsc::Sende
 pub fn stream_failed(error: &str) -> String {
     if error.contains("no more input formats") {
         format!(
-            "pipewire: the compositor offers no video format Freefall can read ({error}): it shares \
+            "pipewire: the compositor offers no video format Dew can read ({error}): it shares \
              only shared-memory or linear DMA-BUF frames in 32-bit RGB, and this compositor or GPU \
              offered neither; capture stopped"
         )
@@ -312,7 +312,7 @@ mod tests {
         worker.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert!(!err.contains("timed out"), "{err}");
-        assert!(err.contains("no video format Freefall can read"), "{err}");
+        assert!(err.contains("no video format Dew can read"), "{err}");
         assert!(err.contains("no more input formats"), "{err}");
         assert!(err.contains("capture stopped"), "{err}");
     }

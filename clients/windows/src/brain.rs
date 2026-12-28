@@ -298,7 +298,7 @@ fn ensure_configured(url:&str,exe:&Path,wait:Duration,launcher:Option<String>,ba
 /// The hint added to "cannot reach the brain" when this client did not
 /// start one (no bundled brain next to it, or a brain that stopped).
 pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in another terminal and leave it open, \
-     or start Freefall from the Start menu. If you pass --brain with another port, give the brain the same port \
+     or start Dew from the Start menu. If you pass --brain with another port, give the brain the same port \
      (freefall-brain.cmd --port N).";
 
 #[cfg(test)]

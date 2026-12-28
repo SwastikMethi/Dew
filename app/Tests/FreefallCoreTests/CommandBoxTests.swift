@@ -176,7 +176,7 @@ private func floating(_ size: CGSize, on visible: CGRect) -> CGRect {
 @Test func everyFreefallShortcutNeedsItsOwnKeys() {
     let c = ShortcutRules.conflict(Shortcut.defaultTalk, others: [Shortcut.defaultTalk])
     #expect(c?.blocking == true)
-    #expect(c?.message.contains("already a Freefall shortcut") == true)
+    #expect(c?.message.contains("already a Dew shortcut") == true)
     #expect(!ShortcutRules.allowed(Shortcut(keyCode: 53, modifiers: [.control]), others: []))  // Esc
     #expect(!ShortcutRules.allowed(Shortcut("cmd+space")!, others: []))  // Spotlight
 }

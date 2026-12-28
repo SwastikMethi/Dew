@@ -2,7 +2,7 @@
 
 Typed and spoken requests get error `missing_key` with "No key for <provider>." in the
 first 40 characters the Mac overlay shows; doctor reports it as FAIL and as a fix, for
-the terminal's model and for the model picked in Freefall.app.
+the terminal's model and for the model picked in Dew.
 """
 
 import asyncio
@@ -69,11 +69,11 @@ def test_spoken_request_without_key_says_no_key_not_speech_failure(monkeypatch):
     [
         (
             "windows",
-            "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Freefall again.",
+            "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Dew again.",
         ),
         (
             "linux",
-            "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Freefall from that terminal.",
+            "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Dew from that terminal.",
         ),
         ("macos", "No key for OpenRouter. Add it in Settings > Models, or export OPENROUTER_API_KEY=<your key>."),
     ],
@@ -120,7 +120,7 @@ def test_doctor_says_the_terminal_fix_does_not_apply_to_the_app(monkeypatch):
     cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("Local", None))
     assert len(fixes) == 1
-    assert fixes[0].endswith("This is only for a brain you start in this terminal: Freefall.app uses Local.")
+    assert fixes[0].endswith("This is only for a brain you start in this terminal: Dew uses Local.")
     # Same provider in the app and here: the fix applies to both, no note.
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("OpenRouter", False))
     assert "only for a brain you start in this terminal" not in fixes[0]
@@ -134,10 +134,10 @@ def test_doctor_fails_when_the_app_model_has_no_saved_key(monkeypatch):
     assert doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Anthropic", True)) == []
     fixes = doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Anthropic", False))
     assert len(fixes) == 1
-    assert "Freefall.app uses Anthropic, which needs ANTHROPIC_API_KEY, but none is saved" in fixes[0]
+    assert "Dew uses Anthropic, which needs ANTHROPIC_API_KEY, but none is saved" in fixes[0]
     assert "pick Local" in fixes[0]
     line = selected_key_report(cfg, "Anthropic", False)[1]
-    assert line.startswith("FAIL: Freefall.app uses Anthropic")
+    assert line.startswith("FAIL: Dew uses Anthropic")
     # Keyless app models are never a fix.
     assert doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Local", None)) == []
 

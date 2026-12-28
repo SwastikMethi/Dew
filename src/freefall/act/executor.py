@@ -64,10 +64,10 @@ class Executor:
             return res
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
-            res.error = "open needs the Freefall app client"
+            res.error = "open needs the Dew app client"
             return res
         if cmd.verb == "copy" and self.live:
-            res.error = "copy needs the Freefall app client"
+            res.error = "copy needs the Dew app client"
             return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()

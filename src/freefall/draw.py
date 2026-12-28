@@ -235,7 +235,7 @@ def _text(raw: str, verb: str) -> str | Bad:
         if len(text) > limit or not text.isprintable():
             return Bad(f"{verb} text must be 1-{limit} printable chars on one line")
     if asks_for_secret(text):
-        return Bad(f"{verb} text asks for a password or code: Freefall never asks for one on screen")
+        return Bad(f"{verb} text asks for a password or code: Dew never asks for one on screen")
     return text
 
 

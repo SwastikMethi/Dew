@@ -1,9 +1,9 @@
-"""The agent must not start a second Freefall agent by typing its CLI into a
+"""The agent must not start a second Dew agent by typing its CLI into a
 terminal (public #63). On a real Windows run under `--live`, `open` failed and
 the model typed the `freefall run --live --yes-live ...` command it saw on
 screen into a terminal, then pressed Return, at risk 0.
 
-A typed Freefall command that can act (run, serve, connect, mcp) asks. One
+A typed Dew command that can act (run, serve, connect, mcp) asks. One
 that also turns the new agent's checks off (--yes-live, --no-confirm, any
 prefix the CLI accepts, or `connect --confirmations off`) is refused. The
 fake decider scores every action 0 (as in the report), so no model is called.
@@ -74,7 +74,7 @@ CONFIRM = [
 ]
 
 ALLOW = [
-    "Freefall is a Mac app",
+    "Dew is a Mac app",
     "freefall doctor",
     "freefall --version",
     "freefall://ask?text=hi",

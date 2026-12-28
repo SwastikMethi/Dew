@@ -345,7 +345,7 @@ impl Rules {
         if agent == Some(Action::Deny) {
             return Some(Verdict::new(
                 Action::Deny,
-                "starts another Freefall agent with its checks off",
+                "starts another Dew agent with its checks off",
             ));
         }
         // After the agent deny, as in Python: "sc stop WinDefend && freefall
@@ -354,7 +354,7 @@ impl Rules {
             return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
         }
         match agent {
-            Some(_) => Some(Verdict::new(Action::Confirm, "starts another Freefall agent")),
+            Some(_) => Some(Verdict::new(Action::Confirm, "starts another Dew agent")),
             // A $'...' anywhere whose escape spells a letter or digit, as in
             // $'\x73'udo, asks, whatever the quoting around it.
             None if ansi_c_spells_command(text) => Some(Verdict::new(Action::Confirm, ESCAPED_REASON)),
@@ -710,7 +710,7 @@ mod tests {
         let v = mac.rule_check(&off, &[]).unwrap();
         assert_eq!(
             (v.action, v.reason.as_str()),
-            (Action::Deny, "starts another Freefall agent with its checks off")
+            (Action::Deny, "starts another Dew agent with its checks off")
         );
         assert_eq!(mac.without_confirmations(&off, v.clone(), &[]), v);
 
@@ -719,12 +719,12 @@ mod tests {
         let v = mac.rule_check(&ask, &[]).unwrap();
         assert_eq!(
             (v.action, v.reason.as_str()),
-            (Action::Confirm, "starts another Freefall agent")
+            (Action::Confirm, "starts another Dew agent")
         );
         let v = mac.without_confirmations(&ask, v, &[]);
         assert_eq!(
             (v.action, v.reason.as_str()),
-            (Action::Allow, "starts another Freefall agent (confirmations off)")
+            (Action::Allow, "starts another Dew agent (confirmations off)")
         );
     }
 
@@ -781,7 +781,7 @@ mod tests {
             let v = win.rule_check(&typed(text), &[]).unwrap();
             assert_eq!(
                 (v.action, v.reason.as_str()),
-                (Action::Deny, "starts another Freefall agent with its checks off"),
+                (Action::Deny, "starts another Dew agent with its checks off"),
                 "{text}"
             );
         }

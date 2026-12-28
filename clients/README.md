@@ -1,4 +1,4 @@
-# Freefall clients for Windows and Linux
+# Dew clients for Windows and Linux
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS
 client is the Swift package in `app/` (moving to `clients/macos/`). Layout,
@@ -63,9 +63,9 @@ names this flag.
 Background mode needs a working stop monitor: without one (no XInput2, or a
 stop shortcut the compositor did not bind) only dry-run and guide run.
 Portal calls time out (10 s for a call, 120 s for a dialog answer).
-After the Wayland portal opens the stream, Freefall waits up to 5 seconds
+After the Wayland portal opens the stream, Dew waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
-or reports an empty size, Freefall uses the frame dimensions.
+or reports an empty size, Dew uses the frame dimensions.
 The capture links only to the portal's own stream: by its `pipewire-serial`
 (ScreenCast v6), or, from an older portal, by the node id that session
 returned, and only when the portal's PipeWire remote lists that node. If it
@@ -74,7 +74,7 @@ a camera.
 Frames come as 32-bit RGB in shared memory or, for compositors that share
 only DMA-BUFs and require a modifier (niri), as linear DMA-BUFs, which the
 CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
-and Freefall find no format in common, PipeWire's error ("no more input
+and Dew find no format in common, PipeWire's error ("no more input
 formats") stops capture at once instead of after the 5 seconds.
 
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
@@ -130,13 +130,13 @@ not verified" before any frame unless the brain proves it back in
 `session.created` (the Mac app's handshake, `core/src/owner.rs`). A brain the
 launch did not start is used but named: "brain not verified: this launch did
 not start the brain". The Windows client starts its brain on the next free
-port when another program (not a Freefall brain) holds the asked one.
+port when another program (not a Dew brain) holds the asked one.
 `FREEFALL_OWNER_BRAIN` names the brain the token is for, so a token in the
 environment is never offered to a brain at another address. Until the proof
 matches, the client acts on nothing the brain sends. A brain started with a
-token serves only the Freefall that started it, so a second launch while it
+token serves only the Dew that started it, so a second launch while it
 runs (a second AppImage, Start menu entry or terminal run) is refused: the
-client says another Freefall is running and to close it first, and exits 3.
+client says another Dew is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.

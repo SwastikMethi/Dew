@@ -219,7 +219,7 @@ mod tests {
     ];
 
     const ALLOW: &[&str] = &[
-        "Freefall is a Mac app",
+        "Dew is a Mac app",
         "freefall doctor",
         "freefall --version",
         "freefall://ask?text=hi",

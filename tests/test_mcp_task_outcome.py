@@ -2,8 +2,8 @@
 answer for another task (public #1159).
 
 #1164: a run that ends on a question to the user ("asked", #94) leaves the
-task "done", like a finished one, so an MCP client could not tell "Freefall
-needs your answer" from "Freefall finished". The MCP read paths now add an
+task "done", like a finished one, so an MCP client could not tell "Dew
+needs your answer" from "Dew finished". The MCP read paths now add an
 `outcome`; state, notes and ids are unchanged, and the app's task.updated
 schema stays as it is.
 

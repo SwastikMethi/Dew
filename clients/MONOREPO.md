@@ -1,6 +1,6 @@
-# Freefall repository layout and the Windows and Linux clients
+# Dew repository layout and the Windows and Linux clients
 
-Freefall has one brain and one client per OS. The brain (Python) plans. Each
+Dew has one brain and one client per OS. The brain (Python) plans. Each
 client captures the screen, reads accessibility, and acts. They speak one
 protocol, written down in `protocol/` and checked against every
 implementation by tests.

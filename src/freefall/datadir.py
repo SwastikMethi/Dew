@@ -1,4 +1,4 @@
-"""What Freefall keeps in its data folder, and whether it can still be used.
+"""What Dew keeps in its data folder, and whether it can still be used.
 
 `freefall doctor` prints this: the folder, whether it is private and writable,
 each store with its size, and a line for every store that cannot be read. The

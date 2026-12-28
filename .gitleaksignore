@@ -8,3 +8,4 @@
 3a4a333ee140b3e2631ee3a06b8e02ddf70b9e3c:scripts/setup_windows_stt.ps1:generic-api-key:28
 3a4a333ee140b3e2631ee3a06b8e02ddf70b9e3c:scripts/setup_windows_tts.ps1:generic-api-key:17
 3a4a333ee140b3e2631ee3a06b8e02ddf70b9e3c:scripts/setup_windows_tts.ps1:generic-api-key:18
+27bb1c8563deab1360a77f44ffa4f093e3c27ac5:src/freefall/windows_speech.py:generic-api-key:20
