@@ -888,6 +888,13 @@ fn companion_bridge() {
                 rows.turbo.installed=rows['turbo-cuda'].installed=true
                 mountPage('models')
                 document.querySelector('[data-do=repairSpeech][data-id="0"]').click()
+                for(const radio of sheet.querySelectorAll('.repair-files input')){
+                    const box=radio.getBoundingClientRect()
+                    const range=document.createRange()
+                    range.selectNodeContents(radio.nextSibling)
+                    const text=range.getBoundingClientRect()
+                    if(!box.width||box.width>24||Math.abs(box.right+8-text.left)>1||Math.abs(box.top+box.height/2-text.top-text.height/2)>2)return
+                }
                 sheet.querySelector('input[value=gpu]').click()
                 if(!sheet.open||!sheet.querySelector('[data-do=confirmRepair]')||prefs.service.pending)return
                 sheet.querySelector('button.subtle[data-do=dismiss]').click()
