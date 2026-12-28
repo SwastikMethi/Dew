@@ -460,4 +460,4 @@ dialog .select-box select[data-key=downloadDevice]{width:100%;max-width:none}
 .setting:has([data-do=repairSpeech]) .row-actions,.setting:has([data-key$="Device"]) .row-actions{flex-wrap:wrap;justify-content:flex-end}
 .repair-files{border:0;margin:0;padding:0}
 .repair-files label{display:flex;align-items:center;gap:8px;padding:9px 0;cursor:pointer}
-.repair-files input{accent-color:#086bff}
+.repair-files input{flex:none;width:16px;height:16px;margin:0;accent-color:#086bff}
