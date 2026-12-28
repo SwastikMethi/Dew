@@ -91,3 +91,39 @@ def test_chatgpt_extraction_has_no_command_tool():
         assert params["baseInstructions"] == PROMPT
         assert params["dynamicTools"] == [] and params["ephemeral"]
     asyncio.run(run())
+
+
+def test_correction_quotes_are_grounded():
+    from freefall.server.learning import extract
+
+    text = "Earlier I had a bike, now I have a car."
+    note = dict(kind="fact", topic_key="vehicle", body="I have a car", previous="I had a bike", sensitive=False)
+
+    async def stream(messages, **kwargs):
+        assert [m.content for m in messages[1:]] == [text]
+        yield json.dumps(note)
+
+    def learn():
+        return asyncio.run(extract(SimpleNamespace(stream=stream), text))
+
+    assert learn() == note
+    for previous in ("I had a truck", "I have a car", "", True):
+        note["previous"] = previous
+        assert learn() is None
+    note.pop("previous")
+    note["body"] = text
+    assert learn() is None
+
+
+def test_windows_service_identity_omits_private_endpoint_details():
+    cfg = Config(provider="openai-compatible:local", decider="local", stt="off")
+    cfg.base_urls["openai-compatible"] = "https://example.invalid/private-path?key=hidden"
+    session = SimpleNamespace(cfg=cfg)
+    services = Session.windows_services(session)
+    assert not services["provider_named"]
+    endpoint = services["service_origins"]["openai-compatible"]
+    assert endpoint.startswith("https://example.invalid#") and "private" not in endpoint and "hidden" not in endpoint
+    cfg.named = frozenset({"provider"})
+    cfg.base_urls["openai-compatible"] = "https://example.invalid/another-path"
+    services = Session.windows_services(session)
+    assert services["provider_named"] and services["service_origins"]["openai-compatible"] != endpoint

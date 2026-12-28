@@ -454,3 +454,7 @@ body:has(#session:not([hidden])) #restore{left:15px;bottom:15px;transform:none}
 .loading h2{font-size:20px;line-height:1.35}
 .loading progress,#sheet progress{width:100%;height:6px;accent-color:#0966e8}
 @media(prefers-reduced-motion:reduce){.loading progress:indeterminate{visibility:hidden}}
+
+dialog .select-box select[data-key=downloadDevice]{width:100%;max-width:none}
+@media(max-width:590px){.setting:has([data-key$="Repair"]),.setting:has([data-key$="Device"]){flex-wrap:wrap}.setting:has([data-key$="Repair"]) .label,.setting:has([data-key$="Device"]) .label{min-width:135px}}
+.setting:has([data-key$="Repair"]) .row-actions,.setting:has([data-key$="Device"]) .row-actions{flex-wrap:wrap;justify-content:flex-end}

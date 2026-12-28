@@ -44,13 +44,17 @@ the bundled Python. Local speech assets are separate from the MSI.
 Open **Voice** or **Local models** to download Whisper Large V3 Turbo,
 Shunya or Libra. Dew verifies each asset, converts Shunya on the PC and
 tests the worker before enabling it. Choose **Use** to activate recognition.
-Libra activates automatically for spoken replies. Install Libra first for CPU
-fallback. On a compatible NVIDIA GPU with at least 4 GB of VRAM and a driver
-that supports CUDA 12.8, select **Enable GPU** to download the optional GPU
-files. **Automatic** prefers the installed GPU files. Choose **CPU** or **GPU**
-under **Processing device** to override it. If GPU startup fails, Dew notifies
-you and tries CPU; **Ready · CPU** appears once the CPU worker is ready.
-Use the **Repair** menu to verify Libra or its installed GPU files.
+Choose **Automatic**, **CPU** or **GPU** before confirming the download.
+Dew checks each model separately and shows the remaining download size.
+GPU processing needs a compatible NVIDIA GPU with at least 4 GB of VRAM
+and a driver supporting CUDA 12.0 for input or CUDA 12.8 for Libra.
+If GPU support is unavailable, the CPU option explains why.
+
+**Automatic** prefers GPU when available. **GPU** requests acceleration
+and reports a fallback if the worker starts on CPU. **CPU** skips optional
+GPU downloads. Use **Processing device** to change the choice later.
+**Enable GPU** keeps the installed CPU model. Libra needs additional GPU
+weights. Use **Repair** to verify the model or its GPU files separately.
 
 Recognition uses a private CUDA runtime on compatible NVIDIA PCs and otherwise runs on the CPU. The files live
 under `%LOCALAPPDATA%\Dew\speech`. Resume reuses interrupted downloads and

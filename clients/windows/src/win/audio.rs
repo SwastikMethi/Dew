@@ -54,7 +54,20 @@ pub fn dictate(worker: &Mutex<Option<ParakeetWorker>>) -> Result<String, String>
 // The bar creates a new WinInput per job. Only one job can lease the warm decoder.
 static BAR_STT: Mutex<Option<LocalSpeech>> = Mutex::new(None);
 
+static INPUT_DEVICES: Mutex<[VoiceDevice; 2]> = Mutex::new([VoiceDevice::Automatic; 2]);
+
+pub(super) fn set_input_devices(settings: &serde_json::Value) {
+    *INPUT_DEVICES.lock().unwrap() = ["turboDevice","shunyaDevice"].map(|k| VoiceDevice::from_setting(&settings[k]));
+}
+
+pub(super) fn input_status() -> Option<(&'static str, &'static str)> {
+    let slot = BAR_STT.try_lock().ok()?;
+    let state = slot.as_ref()?;
+    (state.busy || state.worker.as_ref().is_some_and(|w|w.onset()!=u64::MAX)).then_some((state.model,state.status))
+}
+
 struct LocalSpeech {
+    status: &'static str,
     model: &'static str,
     worker: Option<ParakeetWorker>,
     busy: bool,
@@ -113,7 +126,7 @@ pub(super) fn available(model:&str)->bool {
 
 pub(super) fn switch(model: &'static str) -> (Option<&'static str>, &'static str) {
     let mut slot = BAR_STT.lock().unwrap();
-    let state = slot.get_or_insert(LocalSpeech { model, worker: None, busy: false });
+    let state = slot.get_or_insert(LocalSpeech { model, worker: None, busy: false, status: "Idle" });
     let old = state.worker.as_ref().map(|_| state.model);
     if state.busy { return (Some(state.model), "Mic busy"); }
     if old == Some(model) { return (old, "Ready"); }
@@ -121,6 +134,7 @@ pub(super) fn switch(model: &'static str) -> (Option<&'static str>, &'static str
     state.worker = None; // Drop kills and waits before another CUDA context can start.
     match ParakeetWorker::launch(Some(model)) {
         Ok(worker) => {
+            state.status = worker.status;
             state.worker = Some(worker);
             state.model = model;
             (Some(model), if model == "turbo" { "Turbo ready" } else { "Shunya ready" })
@@ -145,6 +159,7 @@ pub(super) fn release(mut worker: ParakeetWorker) {
 }
 
 pub struct ParakeetWorker {
+    status: &'static str,
     shared: bool,
     child: std::process::Child,
     lines: mpsc::Receiver<(String, u64)>,
@@ -167,6 +182,7 @@ impl ParakeetWorker {
                 Some(w) if w.onset() != u64::MAX => w,
                 stale => { drop(stale); Self::launch(Some(state.model))? }
             };
+            state.status = worker.status;
             state.busy = true;
             return Ok(worker);
         }
@@ -200,7 +216,14 @@ impl ParakeetWorker {
         let bootstrap = "import os,sys;sys.path.insert(0,os.environ['FREEFALL_PARAKEET_RUNTIME']);from freefall.audio.windows_parakeet import main;main()";
         let mut command = Command::new(python);
         command.env_remove("TERRA_LOCAL_STT").env_remove("TERRA_SHARED_STT");
+        let mut gpu = false;
         if let Some(name) = choice {
+            let device = INPUT_DEVICES.lock().unwrap()[usize::from(name == "shunya")];
+            let installed = runtime.join("nvidia/cublas/bin").is_dir()
+                || root.parent().is_some_and(|p|p.join(format!("{name}-cuda/ready")).is_file());
+            gpu = device.wants_gpu(installed);
+            command.env_remove("DEW_STT_VERIFY_GPU");
+            if device == VoiceDevice::Cpu { command.env("DEW_STT_CPU","1"); }
             command.env("TERRA_LOCAL_STT", name).env("TERRA_SHARED_STT", "1");
         }
         let mut child = command
@@ -244,8 +267,16 @@ impl ParakeetWorker {
                 }
             }
         });
-        let worker = Self { child, lines, onset, shared: choice.is_some() };
-        if worker.shared { worker.wait_for("WARM", 60)?; }
+        let mut worker = Self { child, lines, onset, shared: choice.is_some(), status: "Idle" };
+        if worker.shared {
+            let (line,_) = worker.lines.recv_timeout(Duration::from_secs(60)).map_err(|_|"Speech model could not start")?;
+            worker.status = match line.as_str() {
+                "WARM cuda" => "GPU",
+                "WARM cpu" if gpu => "CPU (GPU unavailable)",
+                "WARM cpu" => "CPU",
+                _ => return Err("Speech model could not start".into()),
+            };
+        }
         Ok(worker)
     }
 

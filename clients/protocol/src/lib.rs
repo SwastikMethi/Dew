@@ -337,6 +337,10 @@ pub struct AxResult {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SessionCreated {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_named: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_origins: Option<std::collections::BTreeMap<String,String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_proposals: Option<bool>,
     pub session: String,
     pub brain: String,
@@ -450,6 +454,9 @@ pub struct TaskUpdated {
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryProposed {
+    pub previous: Option<String>,
+    #[serde(default)]
+    pub addition: bool,
     pub project_name: Option<String>,
     pub proposal_id: String,
     pub task_id: u64,

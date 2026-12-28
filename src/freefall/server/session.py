@@ -1,6 +1,7 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
+from urllib.parse import urlsplit
 from io import BytesIO
 
 from PIL import Image
@@ -482,6 +484,18 @@ class Session:
         to that app's pid and nowhere else."""
         return mode in ("dry-run", "guide") or (mode == "background" and bool(self.target_app) and not self.local)
 
+    def windows_services(self):
+        """Only expose origins and a change marker, never keys, paths or URL parameters."""
+        endpoints = {}
+        for spec in (self.cfg.provider, self.cfg.decider, self.cfg.stt):
+            vendor, _ = split_spec(spec.removeprefix("structured:"))
+            url = self.cfg.base_url(vendor)
+            if url:
+                parts = urlsplit(url)
+                origin = f"{parts.scheme}://{parts.netloc}"
+                endpoints[vendor] = origin + "#" + hashlib.sha256(url.encode()).hexdigest()
+        return {"provider_named": "provider" in self.cfg.named, "service_origins": endpoints}
+
     async def create(self, data):
         modes = data.get("modes", [])
         displays = data.get("displays", [])
@@ -535,6 +549,7 @@ class Session:
             session=self.id,
             brain="freefall/0.2",
             provider=self.cfg.provider,
+            **(self.windows_services() if platform == "windows" and self.owner else {}),
             decider=self.cfg.decider,
             # The app names every company these send data to in its disclosure,
             # including for a brain it did not start (public #1250).

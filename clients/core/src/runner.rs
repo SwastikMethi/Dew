@@ -207,6 +207,8 @@ pub fn run_with_output(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ApprovalInput { Approve, Deny, Mic, Cancel }
 
+pub const CHOOSE_PROVIDER: &str = "Choose an AI provider in Dew before starting a task.";
+
 pub enum FrontendEvent {
     Approval(String, String, bool, std::sync::mpsc::Sender<ApprovalInput>),
     ApprovalMic(bool),
@@ -302,12 +304,22 @@ pub fn run_with_frontend(
         c.learning = rx.try_recv().unwrap_or(false);
     }
     let created = c.start(Duration::from_secs(5))?;
+    if frontend.is_some() && (!verified || hooks.consent.is_none()) {
+        return Err("The voice bar requires the verified bundled brain".into());
+    }
+    if frontend.is_some() && expected.is_none() && created.provider_named != Some(true) {
+        return Err(CHOOSE_PROVIDER.into());
+    }
     if let Some((spec,_))=expected && (!verified || created.provider.as_deref()!=Some(spec)){
         return Err("Dew could not verify the selected planner. No screen was shared.".into());
     }
+    let window = frontend.is_some();
     let destination=|vendor:&str|{
         if let Some((spec,url))=expected && spec.split_once(':').is_some_and(|(name,_)|name==vendor) {
             return (!url.is_empty()).then(||url.to_owned());
+        }
+        if window && let Some(url) = created.service_origins.as_ref().and_then(|map|map.get(vendor)) {
+            return Some(url.clone());
         }
         disclosure::env_base_url(vendor)
     };
@@ -329,10 +341,14 @@ pub fn run_with_frontend(
     };
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &destination);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
-        gate.check(&recipients, &mut output)?;
+        if frontend.is_some() {
+            let (key,question) = disclosure::window_disclosure(&created,&destination,a.private.as_deref(),c.learning)?;
+            gate.check_window(format!("{:?}:{key}",a.mode),&question,&mut output)?;
+        } else {
+            let mut recipients = disclosure::recipients(&created, &destination);
+            recipients.extend(disclosure::brain_recipient(&a.brain));
+            gate.check(&recipients, &mut output)?;
+        }
         if a.mode == Mode::Drive || frontend.is_some() {
             c.finish_prompt()?;
         }

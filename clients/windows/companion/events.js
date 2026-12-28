@@ -27,13 +27,38 @@ function providerPage(){
 const speechKeys=['turbo','shunya','libra']
 const gb=n=>n<1e9?Math.ceil(n/1e6)+' MB':(n/1e9).toFixed(1)+' GB'
 const speechInfo=i=>prefs.service.speech?.rows[speechKeys[i]]
+const gpuInfo=i=>prefs.service.speech?.rows[speechKeys[i]+'-cuda']
+const deviceKey=i=>speechKeys[i]+'Device'
+const speechName=i=>i===2?'Libra':voices[i][0]
+function gpuIssue(i){
+ const gpu=gpuInfo(i)
+ return !gpu?'Checking GPU support…':gpu.installed&&gpu.gpu?'':gpu.issue
+}
 function speechDetail(i){
  const row=speechInfo(i)
  if(!row)return installed(i)?'Installed locally':'Local processing'
- if(i===2&&row.installed){
-  return [prefs.libra,prefs.libraFallback?'GPU unavailable':''].filter(Boolean).join(' · ')
+ if(!row.installed)return row.issue?escapeText(row.issue):gb(row.remaining)+' on CPU'
+ const status=i===2?prefs.libra:prefs.inputStatus?.[0]===speechKeys[i]?prefs.inputStatus[1]:'Idle'
+ return [gb(row.used+(gpuInfo(i)?.used||0)),status,i===2&&prefs.libraFallback?'GPU unavailable':''].filter(Boolean).join(' · ')
+}
+function chooseDownload(i,device=0){
+ const row=speechInfo(i),gpu=gpuInfo(i),issue=gpuIssue(i)
+ if(!row||!gpu||prefs.service.pending){
+  if(!prefs.service.pending)send('local','speech','list','')
+  return toast('Wait for the device check and try again.')
  }
- return row.installed?gb(row.used)+' on this PC':row.issue||gb(row.size)+' + '+gb(row.runtime)+(row.gpu?' GPU runtime':' runtime')
+ if(row.issue&&!row.installed)return toast(row.issue)
+ const total=gb(row.remaining+gpu.remaining)
+ const options=['Automatic (recommended) · '+total,'CPU · '+gb(row.remaining),'GPU · '+total]
+ modal(speechName(i),issue?note('CPU only · '+gb(row.remaining))+note(escapeText(issue)):
+  select('downloadDevice',options,device,'Processing device for '+speechName(i))+
+  note('Automatic prefers GPU when available. GPU requests acceleration and reports a fallback. Both include CPU support.')+
+  (gpu.remaining?note('GPU files add '+gb(gpu.remaining)+(i===2?' including separate Libra weights.':'.')):'')+
+  (row.installed?note('Your installed model will be kept.'):''))
+ const footer=document.createElement('div')
+ footer.className='row-end'
+ footer.innerHTML=btn('dismiss','Cancel','subtle')+btn('confirmSpeech','Download','primary',i)
+ sheet.append(footer)
 }
 function downloadProgress(){
  const p=prefs.service.progress
@@ -46,20 +71,22 @@ function speechRow(i){
  const on=row?.installed||i<2&&installed(i)
  const active='<span class="active-label">'+I('Check')+'Active</span>'
  const downloading=prefs.service.progress?.speech
- const repair=i===2?select('libraRepair',['Repair','Repair Libra',...(prefs.service.speech?.rows['libra-cuda']?.installed?['Repair GPU files']:[])],0,'Repair Libra files',prefs.service.pending):ic('repairSpeech','RotateCcw','Verify and repair '+name,i)
- const controls=(downloading===speechKeys[i]||i===2&&downloading==='libra-cuda')?downloadProgress():on?'<div class="row-actions">'+(i===2?'':prefs.voice===i?active:btn('use','Use','secondary',i))+(row?.installed?repair+ic('removeSpeech','Trash2','Remove '+name,i):'')+'</div>':
- btn('getSpeech',I('Download')+(row?.cached?'Resume':'Download'),'secondary',i,prefs.service.pending||row?.issue?'disabled':'')+(row?.cached?ic('removeSpeech','Trash2','Discard partial download',i):'')
- return item(name,speechDetail(i),controls,badge('AudioLines','sky'))
+ const gpu=gpuInfo(i),issue=gpuIssue(i)
+ const repair=select(speechKeys[i]+'Repair',['Repair','Repair model',...(gpu?.installed?['Repair GPU files']:[])],0,'Repair '+name+' files',prefs.service.pending)
+ const loading=downloading===speechKeys[i]||downloading===speechKeys[i]+'-cuda'
+ const controls=loading?downloadProgress():on?'<div class="row-actions">'+(i===2?'':prefs.voice===i?active:btn('use','Use','secondary',i))+(row?.installed?repair+ic('removeSpeech','Trash2','Remove '+name,i):'')+'</div>':
+ btn('getSpeech',I('Download')+(row?.cached?'Resume':'Download'),'secondary',i,prefs.service.pending||!row||row.issue?'disabled':'')+(row?.cached?ic('removeSpeech','Trash2','Discard partial download',i):'')
+ const mainRow=item(name,speechDetail(i),controls,badge('AudioLines','sky'))
+ if(!row?.installed||loading||!gpu)return mainRow
+ const device=prefs[deviceKey(i)]??0
+ const status=issue?escapeText(issue):gpu.installed?'GPU files installed':gb(gpu.remaining)+' GPU download'
+ const action=issue?'CPU only':select(deviceKey(i),['Automatic','CPU','GPU'],device,name+' processing device',prefs.service.pending)
+ const enable=!issue&&!gpu.installed?btn('enableGpu',gpu.cached?'Resume GPU download':'Enable GPU','secondary',i,prefs.service.pending?'disabled':''):''
+ const retry=!issue&&gpu.installed&&speechDetail(i).includes('GPU unavailable')?btn('retryGpu','Retry GPU','secondary',i):''
+ return mainRow+item('Processing device',status,'<div class="row-actions">'+enable+retry+action+'</div>')
 }
 function spokenReplies(){
- const gpu=prefs.service.speech?.rows['libra-cuda']
- const installed=speechInfo(2)?.installed
- const gpuFiles=gpu?.installed?'Installed':gpu?.issue?escapeText(gpu.issue):gpu?.gpu?gb(gpu.size+gpu.runtime)+' download required':'Unavailable on this PC'
- const download=installed&&!gpu?.installed&&gpu?.gpu&&!gpu.issue?btn('getLibraGpu',gpu.cached?'Resume GPU download':'Enable GPU','secondary',null,prefs.service.pending?'disabled':''):''
- return group('Spoken replies',speechRow(2)+
-  (installed?item('Processing device','Automatic prefers installed GPU files.',select('libraDevice',['Automatic','CPU','GPU'],prefs.libraDevice,'Libra processing device'))+
-   item('Optional GPU files',gpuFiles,download):''))+
-  note('Install Libra first for CPU fallback. For GPU processing, use a compatible NVIDIA GPU with at least 4 GB of VRAM and a driver that supports CUDA 12.8, then select Enable GPU.')
+ return group('Spoken replies',speechRow(2))
 }
 function voicePage(){
  return page('Voice','Choose how you talk to Dew.',
@@ -129,9 +156,14 @@ const actions={
  },
  reload:()=>go('models'),
  cancel:()=>send('cancel','ollama'),
- getSpeech:i=>send('local','speech','pull',speechKeys[i]),
- getLibraGpu:()=>send('local','speech','pull','libra-cuda'),
- repairSpeech:i=>send('local','speech','repair',speechKeys[i]),
+ getSpeech:i=>chooseDownload(i),
+ enableGpu:i=>chooseDownload(i,2),
+ retryGpu:i=>change(deviceKey(i),prefs[deviceKey(i)]??0),
+ confirmSpeech(i){
+  const device=Number($('[data-key=downloadDevice]',sheet)?.value??1)
+  dismiss()
+  send('local','speech','pull',speechKeys[i],device)
+ },
  removeSpeech(i){
   confirmAction('Remove model?',(i===2?'Libra':voices[i][0])+' and its runtime will be removed from this PC.','deleteSpeech','','Remove')
   actions.deleteSpeech=()=>{dismiss();send('local','speech','delete',speechKeys[i])}
@@ -232,9 +264,14 @@ document.addEventListener('click',e=>{
 })
 document.addEventListener('change',e=>{
  const key=e.target.dataset.key,value=+e.target.value
- if(key==='libraRepair'){
+ if(key==='downloadDevice')return
+ const repair=speechKeys.find(k=>key===k+'Repair'),i=speechKeys.findIndex(k=>key===k+'Device')
+ if(repair){
   e.target.value='0'
-  if(value)send('local','speech','repair',value===2?'libra-cuda':'libra')
+  if(value)send('local','speech','repair',repair+(value===2?'-cuda':''))
+ }else if(i>=0&&value!==1&&!gpuInfo(i)?.installed){
+  e.target.value=String(prefs[key]??0)
+  chooseDownload(i,value)
  }else if(key)change(key,value)
 })
 document.addEventListener('keydown',e=>{if(e.key==='Escape')shell.classList.remove('menu')})
@@ -249,9 +286,10 @@ bridge.addEventListener('message',({data})=>{
  const old=account
  account=data.account
  const models=data.planners||{}
- prefs={mode:3,sound:true,shortcut:0,voice:2,libraDevice:0,service:models,python:data.python,libra:data.libra,libraFallback:data.libraFallback,preferred:data.prefs?.planner,...data.prefs,logs:data.logs,detailedLogs:data.prefs?.detailedLogs===true,connections:models.connections||{},destinations:models.destinations||{},
+ prefs={mode:3,sound:true,shortcut:0,voice:2,libraDevice:0,service:models,python:data.python,inputStatus:data.inputStatus,libra:data.libra,libraFallback:data.libraFallback,preferred:data.prefs?.planner,...data.prefs,logs:data.logs,detailedLogs:data.prefs?.detailedLogs===true,connections:models.connections||{},destinations:models.destinations||{},
  active:models.active?providers.findIndex(p=>p.vendor===models.active[0]):null,planner:models.active?.[1],installed:data.installed||[],startup:data.startup,drive:data.drive,hotkey:data.hotkey,remember:!!account.email&&!account.paused}
- if(!screenId){lastRevision=models.revision;speech=prefs.voice;mountPage(prefs.complete?'home':'welcome')}
+ if(data.chooseProvider){dismiss();lastRevision=models.revision;speech=prefs.voice;go(prefs.complete?'providers':'provider')}
+ else if(!screenId){lastRevision=models.revision;speech=prefs.voice;mountPage(prefs.complete?'home':'welcome')}
  else if(old.epoch!==account.epoch){dismiss();mountPage(flow.includes(screenId)?'provider':screenId);if(account.email)actions.refresh()}
  else if(!sheet.open&&['home','settings','memory','voice','providers','models','speech'].includes(screenId)){
   const current=$('.downloading',main)
@@ -287,7 +325,7 @@ bridge.addEventListener('message',({data})=>{
   }
   if(event?.action==='repair')toast('Local speech files verified.')
   if(event?.action==='list'&&screenId==='models')send('local','ollama','list','')
-  if(event?.action==='pull'&&screenId==='speech'&&event.speech===speechKeys[speech]&&installed(speech))actions.finish()
+  if(!event?.error&&event?.action==='pull'&&screenId==='speech'&&event.speech===speechKeys[speech]&&installed(speech))actions.finish()
   if(event?.connected){chosen=providers.findIndex(p=>p.vendor===event.connected);plan=prefs.preferred?.[0]===event.connected?Math.max(0,prefs.connections[event.connected].indexOf(prefs.preferred[1])):0;go('planner')}
   if(event?.selected)go(prefs.complete?'providers':'speech')
  }

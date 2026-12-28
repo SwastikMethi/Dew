@@ -308,7 +308,7 @@ impl Bar {
             let Some(view) = &mut self.view else { return };
             let Some(action) = m[0].as_str() else { continue };
             if self.approval.is_some() && !matches!(action, "fit" | "stop" | "decision") { continue; }
-            if matches!(action, "decision" | "draft" | "send" | "mic" | "allow" | "account" | "notes")
+            if matches!(action, "decision" | "draft" | "send" | "mic" | "allow" | "always" | "account" | "notes")
                 && m.as_array().and_then(|v| v.last()).and_then(Value::as_u64) != Some(self.account.epoch)
             { continue; }
             let hwnd = self.hwnd;
@@ -334,7 +334,7 @@ impl Bar {
                 }
                 "ready" => view.ready = true,
                 "notes" if m[1]=="list" && self.expanded && self.consent.is_none() => self.account.notes(&m),
-                "notes" if matches!(m[1].as_str(),Some("approve"|"skip")) && self.expanded && self.consent.is_none() => self.account.notes(&m),
+                "notes" if matches!(m[1].as_str(),Some("approve"|"skip"|"both"|"old")) && self.expanded && self.consent.is_none() => self.account.notes(&m),
                 "test-model" if self.job.is_none() && self.consent.is_none() && m[5]==self.account.epoch =>
                     self.planners.action(&m, self.loading.is_some() || self.playback.is_some()),
                 "cancel-test" if self.planners.in_bar && m[2]==self.account.epoch && m[1]==self.planners.revision =>
@@ -398,6 +398,7 @@ impl Bar {
                     }
                 }
                 "allow" if self.consent.is_some() => self.command(SEND),
+                "always" if self.consent.is_some() && m[1] == true => self.command(MODEL),
                 "stop" => self.command(STOP),
                 "mic" if self.consent.is_none() => self.command(MIC),
                 "expand" => self.command(EXPAND),
@@ -598,7 +599,7 @@ fn terra_bridge() {
         event(Event(E::Progress("Blocked".into())), "Blocked");
         let (choice, decisions) = channel();
         event(Event(E::Approval("test".into(), "Send to fixture?".into(), false, choice)), "Approve action?");
-        when("document.getElementById('allow').textContent==='Approve once' && !document.getElementById('review').hidden",
+        when("document.getElementById('allow').textContent==='Approve once' && document.getElementById('always').hidden && !document.getElementById('review').hidden",
              "document.getElementById('allow').click();chrome.webview.postMessage(['decision','test','approve',false,0]);chrome.webview.postMessage(['decision','stale','deny',false,0]);chrome.webview.postMessage(['decision','test','deny',false,0])");
         wait(|b| b.approval.is_none());
         assert_eq!(decisions.try_recv().unwrap(), runner::ApprovalInput::Deny);
@@ -612,9 +613,9 @@ fn terra_bridge() {
             bar.sync_page();
         });
         wait(|b| b.view.as_ref().unwrap().last["consent"] == true);
-        when("!document.getElementById('review').hidden", "document.getElementById('decline').click()");
+        when("!document.getElementById('review').hidden && !document.getElementById('always').hidden && document.getElementById('allow').textContent==='Allow once'", "document.getElementById('decline').click()");
         wait(|b| b.consent.is_none());
-        assert!(!rx.recv().unwrap());
+        assert!(rx.recv().unwrap().is_none());
         assert!(stop.load(Ordering::Acquire));
         event(Update::Finished(Ok(())), "Stopped");
         BAR.with(|s| {
@@ -645,7 +646,7 @@ fn terra_bridge() {
             assert!(IsWindowVisible(b.stop).as_bool() && IsWindowVisible(b.send).as_bool());
             assert!(b.consent.is_some() && !stopped.load(Ordering::Acquire));
             b.cancel();
-            assert!(!decision.recv().unwrap());
+            assert!(decision.recv().unwrap().is_none());
             assert!(stopped.load(Ordering::Acquire) && interrupted.load(Ordering::Acquire));
             tx.send(Update::Finished(Ok(()))).unwrap();
             b.tick();
