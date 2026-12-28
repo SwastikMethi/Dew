@@ -499,7 +499,10 @@ impl Account {
 
 #[cfg(test)]
 pub(super) fn packaged_account() -> Account {
-    let project = Project::new(option_env!("DEW_BUNDLED_URL").unwrap(), option_env!("DEW_BUNDLED_KEY").unwrap()).unwrap();
+    let (Some(url), Some(key)) = (option_env!("DEW_BUNDLED_URL"), option_env!("DEW_BUNDLED_KEY")) else {
+        panic!("Packaged account tests require Dew public Supabase configuration");
+    };
+    let project = Project::new(url, key).unwrap();
     let settings = http(&project, "GET", "/auth/v1/settings", Value::Null, None).unwrap();
     assert_eq!(settings["external"]["email"], true);
     Account { project: Some(project), ..Default::default() }
@@ -515,14 +518,14 @@ pub(super) fn fixture(label: &str) -> Account {
                 return Ok(json!([]));
             }
             Ok(
-                json!([{"id":"10000000-0000-0000-0000-000000000001","owner_id":"a@example.invalid","kind":"preference","body":"Keep replies short.","revision":1,"topic_key":"reply_length"}]),
+                json!([{"id":"10000000-0000-0000-0000-000000000001","owner_id":"a@example.com","kind":"preference","body":"Keep replies short.","revision":1,"topic_key":"reply_length"}]),
             )
         },
         post: |_, path, body, token| {
             let user = match path {
                 OTP if body["create_user"] == true => return Ok(json!({})),
                 VERIFY if body["type"] == "email" && body["token"] == "123456" => body["email"].as_str().unwrap(),
-                REFRESH if body["refresh_token"] == "rotate-me" => "a@example.invalid",
+                REFRESH if body["refresh_token"] == "rotate-me" => "a@example.com",
                 "logout?scope=local" if token == Some("native-only") => return Ok(Value::Null),
                 _ => return Err(403),
             };
@@ -552,14 +555,14 @@ mod tests {
     #[test]
     fn guest_and_configuration() {
         let mut a = Account::default();
-        a.action(OTP, "a@example.invalid");
+        a.action(OTP, "a@example.com");
         assert!(a.pending.is_none() && a.session.is_none());
         let good = "https://demo.supabase.co";
         let key = "sb_publishable_test";
         assert!(Project::new(good, key).is_some());
         for url in [
             "http://demo.supabase.co",
-            "https://a@b.supabase.co",
+            "https://@demo.supabase.co",
             "https://demo.supabase.co/other",
             "https://demo.supabase.co.evil",
         ] {
@@ -575,7 +578,7 @@ mod tests {
         let mut a = fixture("switch");
         a.action(OTP, "invalid");
         assert!(a.pending.is_none());
-        for email in ["a@example.invalid", "b@example.invalid"] {
+        for email in ["a@example.com", "b@example.com"] {
             a.action(OTP, email);
             finish(&mut a);
             a.action(VERIFY, "000000");
@@ -595,7 +598,7 @@ mod tests {
     #[test]
     fn late_response_cannot_restore_account() {
         let mut a = fixture("late");
-        a.action(OTP, "a@example.invalid");
+        a.action(OTP, "a@example.com");
         finish(&mut a);
         a.action(VERIFY, "123456");
         a.action("back", "");
@@ -611,7 +614,7 @@ mod tests {
         assert!(project.save("rotate-me"));
         a.restore();
         finish(&mut a);
-        assert_eq!(a.display()["email"], "a@example.invalid");
+        assert_eq!(a.display()["email"], "a@example.com");
         assert_eq!(project.read().unwrap().as_deref(), Some("rotated"));
         a.session.as_mut().unwrap().renew = Instant::now();
         a.project.as_mut().unwrap().post = |_, _, _, _| Err(0);
@@ -631,6 +634,7 @@ mod tests {
 const TABLE: &str = "/rest/v1/memories";
 const OFFLINE: &str = "Memory sync unavailable. Try Refresh.";
 type Reply = mpsc::Sender<Result<Vec<String>, String>>;
+type NotesUpdate = Result<(Vec<Value>, &'static str), u32>;
 #[derive(Default)]
 struct Notes {
     saved_at: Option<Instant>,
@@ -638,7 +642,7 @@ struct Notes {
     approval: Option<(String, Value, String, Instant)>,
     rows: Vec<Value>,
     status: &'static str,
-    pending: Option<Receiver<Result<(Vec<Value>, &'static str), u32>>>,
+    pending: Option<Receiver<NotesUpdate>>,
     recall: Option<(String, Reply, Instant)>,
     waiting: Option<(String, Reply, Instant)>,
 }
@@ -965,10 +969,7 @@ impl Account {
                                 && a["project_id"] == b["project_id"]
                                 && a["project_name"] == b["project_name"]
                                 && a["revision"] == b["revision"]
-                                && summaries.next().is_none() =>
-                        {
-                            ()
-                        }
+                                && summaries.next().is_none() => {}
                         _ => return Err(0),
                     }
                 }
@@ -987,7 +988,7 @@ mod note_tests {
         let mut a = fixture("notes");
         a.session = Some(Session {
             id: "alice".into(),
-            email: "a@example.invalid".into(),
+            email: "a@example.com".into(),
             access: "access".into(),
             refresh: "unused".into(),
             renew: Instant::now() + Duration::from_secs(600),

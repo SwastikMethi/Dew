@@ -806,12 +806,12 @@ fn companion_bridge() {
         }
         js(
             &host,
-            "if(screenId==='welcome'){go('home');go('memory');send('account','otp','a@example.invalid')}",
+            "if(screenId==='welcome'){go('home');go('memory');send('account','otp','a@example.com')}",
         );
         wait(&mut host, &|h| h.app.as_ref().unwrap().last["account"]["code"] == true);
         js(&host, "if(sheet.open) {dismiss();send('account','verify','123456')}");
         wait(&mut host, &|h| {
-            h.app.as_ref().unwrap().last["account"]["email"] == "a@example.invalid"
+            h.app.as_ref().unwrap().last["account"]["email"] == "a@example.com"
         });
         js(&host, "if(account.email){go('settings');change('mode',1)}");
         wait(&mut host, &|h| h.settings["mode"] == 1);

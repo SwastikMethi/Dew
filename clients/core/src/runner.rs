@@ -907,7 +907,7 @@ pub(crate) fn ask_voice<T: Transport>(c: &mut Client<T>, frontend: &mut Frontend
                 Ok(ApprovalInput::Mic) => {
                     spoken = None;
                     audio = None;
-                    if c.mic_active { c.stop_voice(); } else if c.start_voice().is_err() { c.stop_voice(); }
+                    if c.mic_active || c.start_voice().is_err() { c.stop_voice(); }
                     notify(frontend, FrontendEvent::ApprovalMic(c.mic_active));
                     continue;
                 }

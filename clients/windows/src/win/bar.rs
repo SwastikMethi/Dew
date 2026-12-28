@@ -1598,7 +1598,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 fn dew_icon() -> Result<HICON, String> {
     unsafe {
         let module = GetModuleHandleW(None).map_err(err)?;
-        LoadIconW(Some(HINSTANCE(module.0)), PCWSTR(1 as *const u16))
+        LoadIconW(Some(HINSTANCE(module.0)), PCWSTR(std::ptr::without_provenance(1)))
             .or_else(|_| LoadIconW(None, IDI_APPLICATION)).map_err(err)
     }
 }
