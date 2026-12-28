@@ -1,0 +1,24 @@
+name: Notify Dew website
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'SwastikMethi/Dew' &&
+      contains(github.event.release.assets.*.name, 'Dew-windows-x64.msi')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Request a website proposal for the published installer
+        env:
+          GH_TOKEN: ${{ secrets.DEW_WEBSITE_DISPATCH_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
+          jq -e '.release.assets | map(.name) | index("SHA256SUMS") != null' "$GITHUB_EVENT_PATH"
+          gh api --method POST repos/SwastikMethi/Dew-Website/actions/workflows/windows-download.yml/dispatches \
+            -f ref=main -f "inputs[tag]=$TAG"

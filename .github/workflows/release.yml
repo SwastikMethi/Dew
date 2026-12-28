@@ -1,4 +1,4 @@
-# On a v* tag: build the downloads whose build scripts are in the tree, then
+# On a merged Windows release PR or a v* tag: build the downloads whose build scripts are in the tree, then
 # a DRAFT release with them, SHA256SUMS, an SBOM and build provenance
 # attestations. Never publishes: a maintainer reads the draft and publishes it.
 #   Freefall-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
@@ -7,6 +7,9 @@
 name: Release
 
 on:
+  pull_request:
+    branches: [main]
+    types: [closed]
   push:
     tags: ["v*"]
 
@@ -14,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.head_ref || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -27,19 +30,33 @@ jobs:
   # Mac updater keeps offering the release it is already running.
   version:
     name: version
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.merged &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release/windows-'))
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      commit: ${{ steps.validate.outputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
-      - name: The tag is v<pyproject.toml version>
+      - name: Match the release branch or tag to pyproject.toml
+        id: validate
         run: |
           want="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "$GITHUB_REF_NAME" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml ($want): bump the version files before tagging"
-            exit 1
+          [[ "$want" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$GITHUB_HEAD_REF" == "release/windows-${want#v}" ]] || exit 1
+          else
+            [[ "$GITHUB_REF_NAME" == "$want" ]] || exit 1
           fi
+          echo "tag=$want" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   appimage:
     name: appimage
@@ -49,6 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
       - name: Is the AppImage build in this tree?
         id: has
@@ -90,6 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
@@ -104,7 +123,7 @@ jobs:
         env:
           DEW_PUBLIC_PROJECT: ${{ vars.DEW_SUPABASE_URL }}
           DEW_PUBLIC_KEY: ${{ vars.DEW_SUPABASE_PUBLISHABLE_KEY }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
           $version = $Matches[1]
@@ -127,7 +146,7 @@ jobs:
   release:
     name: draft-release
     needs: [version, appimage, msi]
-    if: ${{ !cancelled() && !failure() }}
+    concurrency: draft-${{ needs.version.outputs.tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -137,6 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
       # Release files live in dist/ only. The repo's own assets/ folder (README
       # images) never goes near a release.
@@ -158,18 +178,29 @@ jobs:
       # Fails on any file that is not an installer, the SBOM or
       # SHA256SUMS, and when SHA256SUMS does not match the files exactly.
       - name: Only release files in dist/
-        run: python3 scripts/ci/release_files.py dist
+        run: |
+          test -s dist/Dew-windows-x64.msi
+          python3 scripts/ci/release_files.py dist
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*
       - name: Draft release (never published here)
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         # Uploads only into a draft: a release that is already published is never changed.
         # The notes are docs/release-notes/<tag>.md when the tree has it (written
         # for the release), else GitHub's generated list of merged pull requests.
         run: |
+          # Tag creation with GITHUB_TOKEN does not trigger another build.
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$commit" --silent
+          fi
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" != "$commit" ]]; then
+            echo "::error::$TAG does not point to the validated commit"
+            exit 1
+          fi
           notes="docs/release-notes/$TAG.md"
           if [ -f "$notes" ]; then how=(--notes-file "$notes"); else how=(--generate-notes); fi
           if [ "$TAG" = "v0.3.12" ]; then how+=(--prerelease); fi
