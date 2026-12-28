@@ -1,6 +1,6 @@
 [package]
 name = "freefall-protocol"
-description = "Freefall client <-> brain wire contract, v1: event names, envelope and payload types for the Rust clients and the Rust brain"
+description = "Dew client <-> brain wire contract, v1: event names, envelope and payload types for the Rust clients and the Rust brain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

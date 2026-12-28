@@ -150,6 +150,6 @@ elif [ "$SIGNING" = stable ] && [ "$SIGNED_WITH" != "the identity in FREEFALL_SI
   echo "    one they survive rebuilds. Builds signed this way run only on this Mac."
   echo "    Undo: make app-adhoc (ad-hoc signature, permissions drop on each rebuild)."
   if [ -n "$SIGN_KC" ]; then
-    echo "    Remove the local identity: make forget-signing (then allow Freefall again after the next build)."
+    echo "    Remove the local identity: make forget-signing (then allow Dew again after the next build)."
   fi
 fi

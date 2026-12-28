@@ -45,9 +45,9 @@ need_pipewire() {
   [ -e "$HERE/usr/share/freefall/needs-libpipewire" ] || return 0
   "$PY" -I -c 'import ctypes; ctypes.CDLL("libpipewire-0.3.so.0")' 2>/dev/null && return 0
   {
-    echo "error: Freefall's Linux client needs PipeWire's library (libpipewire-0.3.so.0), and this system does not have it."
+    echo "error: Dew's Linux client needs PipeWire's library (libpipewire-0.3.so.0), and this system does not have it."
     echo "Install it with: $(pipewire_install)"
-    echo "Then start Freefall again."
+    echo "Then start Dew again."
   } >&2
   exit 1
 }

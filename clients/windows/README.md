@@ -94,12 +94,12 @@ Esc twice stops everything.
 
 This checkout uses the Codex CLI bundled with the OpenAI desktop app from
 the Microsoft Store (installed on the system drive). Sign in with ChatGPT
-in that app. Freefall checks the registered package under WindowsApps and
+in that app. Dew checks the registered package under WindowsApps and
 ignores npm launchers and PATH. An explicit `FREEFALL_CODEX_BIN` must match
 the packaged executable. No API key is required.
 
 With a Windows build that includes this checkout's Python backend, close
-any older Freefall brain, open a blank Notepad window and run in PowerShell:
+any older Dew brain, open a blank Notepad window and run in PowerShell:
 
 ```powershell
 $env:FREEFALL_PROVIDER = "chatgpt:gpt-6.1-terra"
@@ -123,7 +123,7 @@ Guide answers about the selected app without posting input. Keep it visible
 for temporary points, circles, arrows and highlights. The cues disappear
 after five seconds or when you press a key. Type a follow-up
 to continue in the same session, `/history` to review this session's requests,
-or Enter to finish. Freefall pauses capture at this prompt. Use `/voice`
+or Enter to finish. Dew pauses capture at this prompt. Use `/voice`
 for a single spoken request.
 Use `/talk` at the initial task prompt for spoken follow-ups. The Terra portable
 build uses local Parakeet v3 for both commands. It tries CUDA first and switches
@@ -250,7 +250,7 @@ the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
-Esc twice may not reach Freefall while a window running as administrator
+Esc twice may not reach Dew while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
@@ -337,7 +337,7 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   client acts on nothing the brain sends (no command, element table or
   confirmation reply), and without it the run stops with "brain not
   verified" before any frame. The token never crosses the socket. If another
-  program (not a Freefall brain) holds the asked port, the client starts its
+  program (not a Dew brain) holds the asked port, the client starts its
   brain on the next free one, up to 10 ports on. A brain started by hand
   (`freefall-brain.cmd`, no token) is used as it is, and the run prints
   "brain not verified: this launch did not start the brain".

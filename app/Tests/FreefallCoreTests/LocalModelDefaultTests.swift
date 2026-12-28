@@ -16,7 +16,7 @@ import Testing
     @Test func onboardingNamesTheExactPullCommand() {
         let empty = BrainLaunch.localPullHint(model: "")
         #expect(empty.contains("ollama pull qwen3-vl:4b-instruct once in Terminal (a 3.3 GB download)"))
-        #expect(empty.contains("Freefall never downloads it for you."))
+        #expect(empty.contains("Dew never downloads it for you."))
         #expect(BrainLaunch.localPullHint(model: "qwen3-vl:4b-instruct") == empty)
         let other = BrainLaunch.localPullHint(model: " llava:13b ")
         #expect(other.contains("ollama pull llava:13b once in Terminal."))

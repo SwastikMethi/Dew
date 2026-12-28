@@ -66,4 +66,4 @@ def test_doctor_compares_the_key_vendor_with_the_app_provider(monkeypatch):
     assert all("only for a brain you start in this terminal" not in f for f in fixes)
     # A different key in the app still gets the note.
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("OpenRouter", False))
-    assert fixes[0].endswith("This is only for a brain you start in this terminal: Freefall.app uses OpenRouter.")
+    assert fixes[0].endswith("This is only for a brain you start in this terminal: Dew uses OpenRouter.")

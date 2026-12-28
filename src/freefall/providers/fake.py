@@ -20,7 +20,7 @@ def _demo_script(frame: Frame | None = None) -> str:
         'say "This is a dry run. I plan every click and key, and post nothing."\n'
         f"move {x} {y}\n"
         f"click {x} {y}\n"
-        'type "hello from Freefall"\n'
+        'type "hello from Dew"\n'
         'done "dry run finished, nothing was sent to your apps"\n'
     )
 

@@ -22,4 +22,4 @@ if __name__ == "__main__":
         raise SystemExit(run(os.environ.pop("TERRA_APP", ""), os.environ.pop("TERRA_TASK"),
                              os.environ.pop("TERRA_MODE"), os.environ.pop("TERRA_CLIENT")))
     except (OSError, ValueError, KeyError) as exc:
-        raise SystemExit(f"Freefall: {exc}") from exc
+        raise SystemExit(f"Dew: {exc}") from exc

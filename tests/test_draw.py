@@ -234,7 +234,7 @@ def test_no_system_marks_and_no_invisible_colours():
     for icon in ("apple.logo", "applelogo"):
         r = cmd(f'label 5 5 "x" icon={icon}')
         assert isinstance(r, Rejected) and "not allowed" in r.reason
-    assert cmd('label 5 5 "x" icon=lock.fill').args["icon"] == "lock.fill"  # carries the Freefall mark
+    assert cmd('label 5 5 "x" icon=lock.fill').args["icon"] == "lock.fill"  # carries the Dew mark
     r = cmd("box 1 1 5 5 color=#ff000010")
     assert isinstance(r, Rejected) and "nearly invisible" in r.reason
     assert cmd("box 1 1 5 5 color=#ff000040").args["color"] == "#ff000040"

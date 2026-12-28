@@ -203,7 +203,7 @@ jobs:
           fi
           notes="docs/release-notes/$TAG.md"
           if [ -f "$notes" ]; then how=(--notes-file "$notes"); else how=(--generate-notes); fi
-          if [ "$TAG" = "v0.3.12" ]; then how+=(--prerelease); fi
+          if [ "$TAG" = "v0.3.12" ] || [ "$TAG" = "v0.3.13" ]; then how+=(--prerelease); fi
           d=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
           case "$d" in
             true)

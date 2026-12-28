@@ -812,7 +812,7 @@ class Session:
                     self.drop_audio()
                     await self.audio_error(
                         f"Over {MAX_TALK_S} s. Say it in parts.",
-                        f"That push to talk ran past {MAX_TALK_S} s, the most Freefall transcribes at a "
+                        f"That push to talk ran past {MAX_TALK_S} s, the most Dew transcribes at a "
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
                     )
                     return
@@ -1520,7 +1520,7 @@ class Session:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
-                    raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                    raise instant.InstantError("No screen frame yet: Dew needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
                 await b.raw(lines)
@@ -1790,7 +1790,7 @@ class Session:
                 await self.label("Listening")
 
     async def insert_answer(self, text):
-        """Type an answer Freefall gave into the focused field: one `type`
+        """Type an answer Dew gave into the focused field: one `type`
         line through the same path as MCP act (safety gate, current mode,
         client acknowledgement). Runs as the session job so Stop cancels it."""
         if not isinstance(text, str):

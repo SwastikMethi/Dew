@@ -3,7 +3,7 @@
 A live backend is one persistent realtime session with a multimodal model:
 mic audio and screen frames go in continuously, and events come out (user and
 agent transcripts, agent audio, function calls, barge-in, usage). The
-`LiveAgent` (agent.py) turns function calls into Freefall line commands.
+`LiveAgent` (agent.py) turns function calls into Dew line commands.
 """
 
 from __future__ import annotations

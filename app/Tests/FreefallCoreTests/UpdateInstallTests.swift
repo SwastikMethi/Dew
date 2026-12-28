@@ -101,7 +101,7 @@ import Testing
         #expect(UpdateInstall.trust(running: tampered, candidate: adhoc, manifestTeamID: nil) == .refuse(UpdateInstall.runningBroken))
         #expect(UpdateInstall.trust(running: tampered, candidate: team, manifestTeamID: "ABCDE12345")
             == .refuse(UpdateInstall.runningBroken))
-        #expect(UpdateInstall.runningBroken == "Your installed Freefall's signature does not verify; reinstall from the releases page.")
+        #expect(UpdateInstall.runningBroken == "Your installed Dew's signature does not verify; reinstall from the releases page.")
     }
 
     // MARK: swap and rollback
@@ -171,7 +171,7 @@ import Testing
         let i = installer()
         let cases: [(URL, String, String)] = [
             (try dmg(version: "0.3.0", sig: "broken"), "0.3.0", "code signature is broken"),
-            (try dmg(version: "0.3.0", sig: "valid adhoc", id: "com.evil.app"), "0.3.0", "not Freefall"),
+            (try dmg(version: "0.3.0", sig: "valid adhoc", id: "com.evil.app"), "0.3.0", "not Dew"),
             (try dmg(version: "0.2.5", sig: "valid adhoc"), "0.3.0", "not 0.3.0"),
             (try dmg(version: "0.1.0", sig: "valid adhoc"), "0.1.0", "older version"),
         ]

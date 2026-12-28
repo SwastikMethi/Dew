@@ -1,4 +1,4 @@
-"""Download a pinned Parakeet model into the portable Freefall directory."""
+"""Download a pinned Parakeet model into the portable Dew directory."""
 import hashlib
 import os
 from pathlib import Path

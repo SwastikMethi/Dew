@@ -1,10 +1,10 @@
-"""Dexter step rows to Freefall command lines (pure, no I/O).
+"""Dexter step rows to Dew command lines (pure, no I/O).
 
 A Dexter step is a few mouse rows 33 ms apart, all aimed at one cursor
 target: (x, y) in 0..1 of the capture, left and right button levels, and a
 scroll level. The model picks one gesture per step (move, hold, click, double
 click, right click, scroll up, scroll down); `classify` reads it back from the
-rows. `Lane` turns gestures into ordinary Freefall lines (`move`, `click`,
+rows. `Lane` turns gestures into ordinary Dew lines (`move`, `click`,
 `double`, `click X Y right`, `scroll`, `drag`), so they go through the same
 safety gate, modes and client executor as any planner line.
 
@@ -21,7 +21,7 @@ from .wire import Rect
 
 MOVE_MIN_PX = 3  # smaller moves are not worth a command
 DRAG_MIN_PX = 4  # a hold released closer than this is a click
-SCROLL_PX = 40  # one wheel line in Freefall's scroll grammar (EventPlan.scrollPxPerLine)
+SCROLL_PX = 40  # one wheel line in Dew's scroll grammar (EventPlan.scrollPxPerLine)
 
 
 @dataclass(frozen=True)

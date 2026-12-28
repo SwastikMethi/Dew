@@ -13,7 +13,7 @@ public enum ChatGPTPlan {
 
     /// The one line shown next to the option.
     public static let explainer =
-        "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; Freefall only runs the CLI and never reads your Codex sign-in."
+        "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; Dew only runs the CLI and never reads your Codex sign-in."
 
     public enum SignIn: Equatable, Sendable {
         case unchecked, missing, chatgpt, apiKey, signedOut, unknown

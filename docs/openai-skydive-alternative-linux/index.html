@@ -10,15 +10,15 @@
 <body>
 <main class="wrap">
   <nav><a href="https://github.com/SwastikMethi/Dew">Dew on GitHub</a> | <a href="https://github.com/SwastikMethi/Dew/blob/main/clients/windows/README.md#terra-bar-with-local-speech">Windows setup</a> | <a href="https://github.com/SwastikMethi/Dew/issues">Dew Issues</a></nav>
-  <p><strong>Freefall archive.</strong> This article describes the original project in December 2026. For Dew, use Windows setup above.</p>
+  <p><strong>Dew archive.</strong> This article uses the current name for the original Freefall project as it stood in December 2026. For Dew, use Windows setup above.</p>
 <article>
   <h1>OpenAI Skydive alternative for Linux</h1>
-  <p><b>Freefall is a free, open-source (MIT) agent that sees your screen and acts in your apps, and runs on Mac, Windows and Linux</b> (v0.3.0, 17 Dec 2026; Windows and Linux in preview).</p>
+  <p><b>Dew is a free, open-source (MIT) agent that sees your screen and acts in your apps, and runs on Mac, Windows and Linux</b> (v0.3.0, 17 Dec 2026; Windows and Linux in preview).</p>
   <p class="dateline">Updated 17 Dec 2026. Every fact on this page is as of that date.</p>
 
   <div class="verdict">
-    <strong>On Linux: Freefall</strong>
-    <p>OpenAI Skydive launched for macOS only. Freefall v0.3.0 ships <code>Freefall-linux-x86_64.AppImage</code> for X11 and Wayland: make it executable (<code>chmod +x Freefall-linux-x86_64.AppImage</code>) and run it. It works with OpenAI, Anthropic, Google Gemini, OpenRouter, or a local model through Ollama or LM Studio, and nothing is captured or sent before you agree: the client names every service that gets your screen and asks once.</p>
+    <strong>On Linux: Dew</strong>
+    <p>OpenAI Skydive launched for macOS only. The original v0.3.0 release ships <code>Freefall-linux-x86_64.AppImage</code> for X11 and Wayland: make it executable (<code>chmod +x Freefall-linux-x86_64.AppImage</code>) and run it. It works with OpenAI, Anthropic, Google Gemini, OpenRouter, or a local model through Ollama or LM Studio, and nothing is captured or sent before you agree: the client names every service that gets your screen and asks once.</p>
     <p><b>It is a preview.</b> It is built and tested in CI but still needs more testing on real machines: expect rough edges. Drawing on screen is macOS only for now.</p>
   </div>
 
@@ -28,7 +28,7 @@
   <table>
     <thead><tr><th></th><th>On Linux</th><th>What it is</th></tr></thead>
     <tbody>
-      <tr><th>Freefall</th><td>Yes, v0.3.0 AppImage for x86_64, X11 and Wayland (preview)</td><td>Open-source (MIT) desktop agent for Mac, Windows and Linux, any model</td></tr>
+      <tr><th>Dew</th><td>Yes, v0.3.0 AppImage for x86_64, X11 and Wayland (preview)</td><td>Open-source (MIT) desktop agent for Mac, Windows and Linux, any model</td></tr>
       <tr><th>Opensky</th><td>Yes, AppImage or tar.gz for x64</td><td>Open-source (MIT) desktop agent, voice or text</td></tr>
       <tr><th>DeskDive</th><td>Yes, binaries for x86_64 and ARM64; mainly tested on X11</td><td>Open-source (MIT or Apache-2.0) Rust agent with an MCP server</td></tr>
       <tr><th>Open Skydive (Valen Team)</th><td>Yes, a Debian/Ubuntu package; desktop control needs X11</td><td>Open-source (Apache 2.0) agent with local English or Mandarin speech</td></tr>
@@ -47,20 +47,20 @@
     <li>A missing model key ends the request at once, and the help names the fix for Linux (<code>export</code>).</li>
     <li>An OK button in a dialog such as "Delete report? This cannot be undone." asks first, as on the Mac. Background mode presses buttons on desktops in any language.</li>
   </ul>
-  <p>Full list: Freefall v0.3.0 release notes. Also on a Mac or Windows? See <a href="../best-openai-skydive-alternatives/">the best OpenAI Skydive alternatives</a> and <a href="../freefall-vs-opensky/">Freefall vs Opensky</a>.</p>
+  <p>Full list: The original v0.3.0 release release notes. Also on a Mac or Windows? See <a href="../best-openai-skydive-alternatives/">the best OpenAI Skydive alternatives</a> and <a href="../freefall-vs-opensky/">Dew vs Opensky</a>.</p>
 
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Is there an OpenAI Skydive alternative for Linux?</h3>
-  <p>Yes. Freefall v0.3.0 (17 Dec 2026) has a Linux x86_64 AppImage (preview): free and open source (MIT), with any model including local ones, and nothing is captured or sent before you agree. Opensky (MIT), DeskDive and Open Skydive (Valen Team) also run on Linux. OpenAI Skydive launched for macOS only.</p>
-  <h3>Does Freefall run on Linux?</h3>
-  <p>Yes, as a preview. Freefall v0.3.0 ships <code>Freefall-linux-x86_64.AppImage</code>: make it executable and run it (release). It works on X11 and Wayland, including niri.</p>
+  <p>Yes. The original v0.3.0 release (17 Dec 2026) has a Linux x86_64 AppImage (preview): free and open source (MIT), with any model including local ones, and nothing is captured or sent before you agree. Opensky (MIT), DeskDive and Open Skydive (Valen Team) also run on Linux. OpenAI Skydive launched for macOS only.</p>
+  <h3>Does Dew run on Linux?</h3>
+  <p>Yes, as a preview. The original v0.3.0 release ships <code>Freefall-linux-x86_64.AppImage</code>: make it executable and run it (release). It works on X11 and Wayland, including niri.</p>
   <h3>Does OpenAI Skydive run on Linux?</h3>
   <p>No. OpenAI Skydive launched on 14 Dec 2026 in the ChatGPT desktop app for macOS on Apple silicon.</p>
   <h3>Can I run an OpenAI Skydive alternative on Linux with a local model?</h3>
-  <p>Yes. Freefall works with local models through Ollama or LM Studio, and when your planner runs on your computer, the safety check and speech-to-text stay on it too, unless you choose a hosted one.</p>
+  <p>Yes. Dew works with local models through Ollama or LM Studio, and when your planner runs on your computer, the safety check and speech-to-text stay on it too, unless you choose a hosted one.</p>
   <h3>Can I automate Linux with Claude or Gemini instead?</h3>
-  <p>Claude Computer Use is an Anthropic API for developers to build their own computer-use agent, not a ready app. Gemini Agent runs web tasks in a cloud virtual machine, not in native desktop apps. Freefall works with Anthropic and Gemini models on Linux.</p>
+  <p>Claude Computer Use is an Anthropic API for developers to build their own computer-use agent, not a ready app. Gemini Agent runs web tasks in a cloud virtual machine, not in native desktop apps. Dew works with Anthropic and Gemini models on Linux.</p>
   </section>
 </article>
 </main>

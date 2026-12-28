@@ -261,7 +261,7 @@ pub fn run_with_frontend(
         && std::env::var("FREEFALL_TERRA_PORTABLE").as_deref() == Ok("1")
         && hooks.owner_token.is_none()
     {
-        return Err("Dew requires the verified bundled brain. Close any other Freefall session.".into());
+        return Err("Dew requires the verified bundled brain. Close any other Dew session.".into());
     }
     if a.mode == Mode::Drive {
         if !cfg!(windows)
@@ -1503,7 +1503,8 @@ mod tests {
     #[test]
     fn a_brain_that_serves_another_freefall_is_named_plainly() {
         use crate::session::ANOTHER_FREEFALL;
-        assert_eq!(exit_code(Err(ANOTHER_FREEFALL.into())), ANOTHER_FREEFALL_EXIT);
+        assert!(ANOTHER_FREEFALL.starts_with("another Dew is running"));
+        assert_eq!(exit_code(Err(ANOTHER_FREEFALL.into())), 3);
         assert_eq!(exit_code(Err("cannot reach the brain: refused".into())), 1);
     }
 
@@ -1678,12 +1679,12 @@ mod tests {
             (
                 "freefall-windows/0.2",
                 "missing_key",
-                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Freefall again.",
+                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Dew again.",
             ),
             (
                 "freefall-linux/0.2",
                 "missing_key",
-                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Freefall from that terminal.",
+                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Dew from that terminal.",
             ),
             (
                 "freefall-linux/0.2",

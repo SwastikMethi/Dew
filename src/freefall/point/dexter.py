@@ -3,7 +3,7 @@
 The planner hands over one short instruction (`Click the "Apply" button`).
 This client streams the target app's frames and a virtual cursor to a
 dexter-server (local MLX on a Mac, or a GPU box) at the server's control rate,
-asks for a step every few frames, and turns each step into Freefall command
+asks for a step every few frames, and turns each step into Dew command
 lines that the caller dispatches through the safety gate and the client.
 
 Privacy: frames come only from the session ring, which the client fills with

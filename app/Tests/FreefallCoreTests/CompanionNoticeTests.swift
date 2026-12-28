@@ -30,7 +30,7 @@ import Testing
         let key = "Task failed: ProviderError: HTTP 401 from api.example.com: invalid api key provided [redacted]"
         let n = CompanionNotice.error(code: "task", message: key)
         #expect(n.short == "The model refused the key" && n.full == key + ". Re-enter the key in Settings > Models.")
-        let slow = "Task failed: ProviderError: the Codex turn took longer than 120 s, so it was stopped by Freefall"
+        let slow = "Task failed: ProviderError: the Codex turn took longer than 120 s, so it was stopped by Dew"
         #expect(CompanionNotice.error(code: "task", message: slow).short == "The model took too long")
     }
 

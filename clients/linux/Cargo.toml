@@ -1,6 +1,6 @@
 [package]
 name = "freefall-linux"
-description = "Freefall client for Linux (X11 and Wayland)"
+description = "Dew client for Linux (X11 and Wayland)"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.87"

@@ -7,7 +7,7 @@ the timing table the numbers then sit under the wrong heading, which reads as
 the wrong number.
 
 A zero-width joiner sequence (a family emoji, a flag) counts its parts here
-rather than as the one glyph a terminal draws. Nothing Freefall prints is
+rather than as the one glyph a terminal draws. Nothing Dew prints is
 built from those.
 """
 

@@ -44,6 +44,7 @@ CLIENT_ERRORS = {
     "Dew cannot control its own window", "Input target unavailable",
     "interrupted: pointer moved during review", "interrupted: pointer moved before SendInput",
     "interrupted: the input hooks are lost", "interrupted: user input while typing",
+    "bad_command: release Shift, Ctrl, Alt and Win before Dew types",
     "bad_command: release Shift, Ctrl, Alt and Win before Freefall types",
     "bad_command: point outside the frame", "pointer outside the addressable Windows desktop",
     "bad_command: interrupted by the user", "bad_command: stopped by the user",

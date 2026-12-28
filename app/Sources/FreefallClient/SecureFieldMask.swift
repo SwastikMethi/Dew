@@ -55,10 +55,10 @@ public final class SecureFieldMask: @unchecked Sendable {
             switch self {
             case .noAccess: return "Allow Accessibility to share the screen"
             case .noBounds: return "Screen paused: a password field is focused"
-            case .focusedUnknown: return "Freefall can't check the focused field for a password. Click into the app to continue."
-            case .webFieldUnknown: return "Freefall can't check this page for password fields. Click into the page to continue."
+            case .focusedUnknown: return "Dew can't check the focused field for a password. Click into the app to continue."
+            case .webFieldUnknown: return "Dew can't check this page for password fields. Click into the page to continue."
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
-            case .webPageHidden: return "Freefall can't see this page's content, so it can't check it for password fields."
+            case .webPageHidden: return "Dew can't see this page's content, so it can't check it for password fields."
             }
         }
     }
