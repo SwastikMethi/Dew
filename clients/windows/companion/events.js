@@ -1,4 +1,5 @@
 'use strict'
+let prefs
 const bridge=window.chrome.webview
 const send=(...m)=>bridge.postMessage([...m,account?.epoch??0])
 const change=(key,value)=>send('set',key,value)

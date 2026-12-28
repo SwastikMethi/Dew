@@ -36,6 +36,7 @@ class Shunya:
                     if "int8_float16" in ctranslate2.get_supported_compute_types("cuda"):
                         self.device = "cuda"
                 except (RuntimeError, ValueError):
+                    # Keep the CPU default when CUDA capability detection fails.
                     pass
 
         class LocalWhisper(WhisperModel):

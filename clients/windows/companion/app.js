@@ -28,7 +28,7 @@ const sections={home:['House','Home'],providers:['Cloud','Providers'],models:['H
 const flow=['welcome','tour','provider','planner','speech','finish']
 const modes=['Preview','Guide','Background','Drive']
 const modeDesc=['See the plan before any changes.','Follow the steps yourself.','Run the task in one app.','Let Dew work across your screen.']
-let prefs,account,screenId='',tourIndex=0,chosen=0,speech=2,plan=0
+let account,screenId='',tourIndex=0,chosen=0,speech=2,plan=0
 let unmount=()=>{},cleanupModal=()=>{},toastTimer
 const activeName=()=>escapeText(prefs.planner||'Configure in Providers')
 const chosenVoice=()=>voices[prefs.voice][0]
