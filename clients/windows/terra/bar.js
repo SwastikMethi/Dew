@@ -177,6 +177,17 @@ function updateMascot(){
  if($('mascot').getAttribute('src')!==src)$('mascot').src=src;
 }
 reducedMotion.addEventListener('change',updateMascot);
+const feedbackPanel=$('bar-feedback'),feedbackSend=$('feedback-send');
+const feedbackCodes={'policy-block':'Policy block','verification-expired':'Verification expired','key-changed':'Key changed',network:'Connection failed',unavailable:'Service unavailable',unknown:'Unknown error'};
+feedbackSend.onclick=e=>{
+ if(!e.isTrusted||!state.feedback)return;
+ feedbackSend.disabled=true;
+ feedbackSend.textContent='Sending…';
+ post('feedback','send',state.feedback.id);
+};
+$('feedback-dismiss').onclick=e=>{if(e.isTrusted&&state.feedback)post('feedback','dismiss',state.feedback.id)};
+$('feedback-form').onclick=e=>{if(e.isTrusted)post('feedback-form')};
+$('feedback-logs').onclick=e=>{if(e.isTrusted)post('feedback-logs')};
 bridge.addEventListener('message',({data:s})=>{
  if(Array.isArray(s.targets)){
   if(!state.idle||state.mode===3)return;
@@ -279,6 +290,13 @@ bridge.addEventListener('message',({data:s})=>{
  interrupt.checked=s.interrupt;
  reply.textContent=s.reply;
  reply.hidden=!s.reply||!expanded;
+ feedbackPanel.hidden=!s.feedback||!expanded||!!s.approval;
+ if(s.feedback){
+  const {version,operation,code,state:delivery}=s.feedback;
+  $('feedback-summary').textContent='Dew '+version+' · '+({task:'Task',provider:'Provider',speech:'Speech',account:'Dew account',memory:'Memory'}[operation]||'Dew')+' · '+feedbackCodes[code];
+  feedbackSend.disabled=delivery==='sending'||delivery==='sent';
+  feedbackSend.textContent={ready:'Send feedback',sending:'Sending…',sent:'Feedback sent',retry:'Retry feedback'}[delivery];
+ }
  draft();
  if(focus&&!s.approval)(picker.hidden?input:$('closeOptions')).focus({preventScroll:true});
 });

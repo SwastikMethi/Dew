@@ -4,8 +4,62 @@ import uuid
 import pytest
 from brain_host import as_brain_host
 from test_background_recovery import planner, refuse
-from test_server import client, frame, send, until, ack
+from test_server import HEADER, client, frame, send, until, ack
 from freefall.server import recovery as r
+
+
+@pytest.mark.parametrize("task,button,editor", [
+    ("Open Gmail and compose a draft email sending it to myself", "Compose", "Body"),
+    ("Open WhatsApp, search for BHAI and send him a message saying hi.", "WhatsApp", "Message"),
+])
+def test_replans_before_composing_and_confirms_once(monkeypatch, tmp_path, task, button, editor):
+    from test_elements import payload
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("FREEFALL_TERRA_PORTABLE", "1")
+    monkeypatch.setenv("DEW_WINDOWS_HOST", "1")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    steps = ["click 90 88", "press #1", 'type #1 "hello"', "press #1", 'done "sent"']
+    planner(monkeypatch, [[step] for step in steps], [])
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True, capabilities=["ax.elements"]) as (ws, s):
+            s.cfg.provider = "chatgpt:gpt-6.1-terra"
+            s.cfg.decider = "local"
+            monkeypatch.setattr(s, "require_key", lambda *_: None)
+            await send(ws, "ax.elements", **payload(size=(128, 96)))
+            await send(ws, "input.text.append", text=task,
+                       terra_voice=True, source="voice")
+            sent, approvals = [], []
+            async with asyncio.timeout(10):
+                while True:
+                    event = json.loads(await ws.recv())
+                    kind, data = event["type"], event["data"]
+                    assert kind != "error", (sent, data)
+                    if kind == "confirm.request":
+                        assert len(sent) == 2 and not approvals
+                        approvals.append(data["cmd_id"])
+                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                        continue
+                    elif kind == "computer.commands":
+                        cmd, = data["cmds"]
+                        assert cmd["line"] == steps[len(sent)+1]
+                        if len(sent) == 2:
+                            assert approvals == [cmd["cmd_id"]]
+                        await ack(ws, cmd)
+                        if cmd["line"].startswith("done"):
+                            break
+                        sent.append(cmd["line"])
+                    elif kind != "computer.label.updated" or not data["label"].startswith("Trying another"):
+                        continue
+                    seq = 18 + len(sent)
+                    title = [button, editor, "Send", "Sent"][len(sent)]
+                    el = dict(n=1, role="field" if title == editor else "button", title=title, x=1, y=1, w=20, h=20)
+                    image = frame(seq, ["red", "green", "blue", "white"][len(sent)])
+                    await ws.send(HEADER.pack(1, float(seq), seq) + image[HEADER.size:])
+                    await send(ws, "media.frame.meta", seq=seq, display=7, captured=seq-0.1)
+                    await send(ws, "ax.elements", **payload(el, seq=seq, size=(128, 96)))
+    asyncio.run(run())
 
 
 def test_retention(tmp_path):

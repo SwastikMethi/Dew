@@ -273,10 +273,16 @@ impl Bar {
         let pause = self.pause.is_some();
         let speaking = self.playback.is_some();
         let scope = get(self.scope);
+        let status = get(self.status);
+        let reply = get(self.reply);
+        let planners = self.planners.bar_state();
+        let account = self.account.display();
+        self.feedback.observe(feedback::bar_error(&status, &reply, &planners, &account));
         let state = json!({
+            "feedback":self.feedback.state(),
             "approval":self.approval.as_ref().map(|(id,_,active)| json!({"id":id,"active":active})),
-            "planners":self.planners.bar_state(), "account":self.account.display(), "transcript":self.transcript,"showTranscript":self.show_transcript,"sound":self.sound,"listening":pause,
-            "status":get(self.status),"reply":get(self.reply),"draft":get(self.task),"revision":view.revision,
+            "planners":planners, "account":account, "transcript":self.transcript,"showTranscript":self.show_transcript,"sound":self.sound,"listening":pause,
+            "status":status,"reply":reply,"draft":get(self.task),"revision":view.revision,
             "speaking":self.playback.as_ref().is_some_and(|cancel| !cancel.load(Ordering::Acquire)),
             "idle":idle,"busy":self.job.is_some(),"expanded":self.expanded,"consent":self.consent.is_some(),
             "mode":self.mode,"target":scope.split_once('·').map_or(scope.as_str(),|(_,s)|s.trim()),"targetApp":self.app,
@@ -332,6 +338,9 @@ impl Bar {
                     if decision != Mic { self.close_approval(); }
                     let _ = tx.send(decision);
                 }
+                "feedback" if m[3] == self.account.epoch => self.feedback.action(&m[1], &m[2]),
+                "feedback-form" if m[1] == self.account.epoch => feedback::open_form(hwnd),
+                "feedback-logs" if m[1] == self.account.epoch => feedback::open_logs(),
                 "ready" => view.ready = true,
                 "notes" if m[1]=="list" && self.expanded && self.consent.is_none() => self.account.notes(&m),
                 "notes" if matches!(m[1].as_str(),Some("approve"|"skip"|"both"|"old")) && self.expanded && self.consent.is_none() => self.account.notes(&m),

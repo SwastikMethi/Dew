@@ -1,3 +1,4 @@
+use super::super::memory::{VAULT_CHANGED, VAULT_VERIFY};
 use serde_json::{Value, json};
 use std::os::windows::process::CommandExt;
 use std::{
@@ -22,6 +23,8 @@ pub(super) struct Planners {
     pub(super) libra_pending: bool,
     saved: Vec<Value>,
     pub(super) vault_error: String,
+    vault_code: String,
+    vault_restore: bool,
     checking: bool,
     pub(super) in_bar: bool,
     resume: bool,
@@ -72,7 +75,7 @@ impl Planners {
         self.pending.is_some()
     }
     pub(super) fn state(&self) -> Value {
-        json!({"saved":self.saved,"vaultError":self.vault_error,"checking":self.checking && !self.in_bar,"inBar":self.in_bar,"resume":self.resume,"inventory":self.inventory,"speech":self.speech,"speechPending":self.speech_pending,"progress":self.progress,"active":self.active,"verified":self.verified,"pending":self.pending.is_some(),"event":self.event,"revision":self.revision,
+        json!({"saved":self.saved,"vaultError":self.vault_error,"vaultCode":self.vault_code,"vaultRestore":self.vault_restore,"checking":self.checking && !self.in_bar,"inBar":self.in_bar,"resume":self.resume,"inventory":self.inventory,"speech":self.speech,"speechPending":self.speech_pending,"progress":self.progress,"active":self.active,"verified":self.verified,"pending":self.pending.is_some(),"event":self.event,"revision":self.revision,
             "destinations":self.connections.iter().map(|(k,v)|(k,&v["url"])).collect::<BTreeMap<_,_>>(),
             "connections":self.connections.iter().map(|(k,v)|(k,&v["models"])).collect::<BTreeMap<_,_>>()})
     }
@@ -235,6 +238,8 @@ impl Planners {
             return;
         }
         self.vault_error.clear();
+        self.vault_code.clear();
+        self.vault_restore = false;
         self.revision += 1;
         self.in_bar = false;
         self.resume = false;
@@ -267,13 +272,23 @@ impl Planners {
         std::thread::spawn(move || {
             let reply = match call(body) {
                 Ok(data) => json!({"vault":data}),
-                Err(status) => json!({"vaultError":match status {
+                Err(status) => json!({"vaultCode":match status {
+                    VAULT_VERIFY => "verification-expired",
+                    VAULT_CHANGED => "key-changed",
+                    0 => "network",
+                    404 | 403 | 429 => "unavailable",
+                    _ => "unknown",
+                },"vaultError":match status {
+                    VAULT_VERIFY if request["op"] == "restore" => "Verify your email again, then restore your key within 5 minutes.",
+                    VAULT_VERIFY => "Verify your email again, then change your saved key within 5 minutes.",
+                    VAULT_CHANGED => "This saved key changed. Refresh saved keys and try again.",
                     404 => "Saved keys are unavailable on this server. Check the provider connections migration.",
-                    401 => "Your Dew session expired. Sign in again under Memory.",
+                    401 => "Your Dew session expired. Sign in again under Providers.",
                     403 => "This Dew account cannot access saved keys.",
-                    400 if request["op"] != "list" => "Refresh saved keys and verify your email again before changing a key.",
+                    400 => "The saved key request could not be completed. Refresh saved keys and try again.",
+                    0 => "Could not reach saved keys. Check your connection and retry.",
                     429 => "Too many requests. Retry saved keys later.",
-                    _ => "Could not reach saved keys. Check your connection and retry.",
+                    _ => "Saved keys are temporarily unavailable. Try again later.",
                 }}),
             };
             let _ = tx.send((request, reply));
@@ -282,7 +297,7 @@ impl Planners {
 
     pub(super) fn poll(&mut self) {
         let Some(rx) = &self.pending else { return };
-        let (mut request, reply) = loop {
+        let (mut request, mut reply) = loop {
             let Ok((request, reply)) = rx.try_recv() else { return };
             if reply["progress"].is_string() {
                 self.progress = reply;
@@ -293,6 +308,13 @@ impl Planners {
         self.cancel();
         self.revision += 1;
         let vendor = request["vendor"].as_str().unwrap().to_owned();
+        if reply["error"].is_string() {
+            reply["operation"] = json!(match vendor.as_str() {
+                "speech" => "speech",
+                "ollama" => "local-model",
+                _ => "provider",
+            });
+        }
         if vendor == "speech" {
             if reply["speech"].is_object() {
                 self.speech = reply["speech"].clone();
@@ -300,12 +322,14 @@ impl Planners {
                 if request["action"] == "pull" {
                     self.speech_choice = Some((request["model"].as_str().unwrap().into(),request["device"].clone()));
                 }
-                self.event = json!({"speech":request["model"],"action":request["action"],"error":reply["error"]});
+                self.event = json!({"operation":"speech","speech":request["model"],"action":request["action"],"error":reply["error"]});
             } else {
                 self.event = reply;
             }
         } else if let Some(error) = reply["vaultError"].as_str() {
             self.vault_error = error.to_string();
+            self.vault_restore = request["op"] == "restore";
+            self.vault_code = reply["vaultCode"].as_str().unwrap_or_default().to_owned();
         } else if let Some(data) = reply.get("vault") {
             self.event = Value::Null;
             match request["op"].as_str() {

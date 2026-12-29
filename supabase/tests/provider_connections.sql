@@ -23,6 +23,12 @@ begin
         perform public.dew_connection('restore','openai','https://api.openai.com/v1',expected=>rev);
         assert false;
     exception when raise_exception then assert sqlerrm='Connection changed'; end;
+    perform set_config('request.jwt.claims',jsonb_set(claims,'{amr,0,timestamp}',
+        to_jsonb(extract(epoch from now() - interval '6 minutes')))::text,true);
+    begin
+        perform public.dew_connection('restore','openai','https://api.openai.com/v1',expected=>rev);
+        assert false;
+    exception when raise_exception then assert sqlerrm='Verify by email again'; end;
     perform set_config('request.jwt.claims',(claims-'amr')::text,true);
     begin
         perform public.dew_connection('restore','openai','https://api.openai.com/v1',expected=>rev);
@@ -38,6 +44,8 @@ begin
     assert public.dew_connection('restore','openai','https://api.openai.com/v1',expected=>replacement)->>'key'='replacement';
     perform public.dew_connection('remove','openai','https://api.openai.com/v1',expected=>replacement);
     assert (select count(*) from public.provider_connections) = 0;
+    rev := (public.dew_connection('save','openrouter','https://openrouter.ai/api/v1','example','dummy')->>'revision')::uuid;
+    assert public.dew_connection('restore','openrouter','https://openrouter.ai/api/v1',expected=>rev)->>'key'='dummy';
     perform public.dew_connection('save','openai','https://api.openai.com/v1','example','test-only');
 end;
 $$;

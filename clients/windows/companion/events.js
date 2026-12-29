@@ -1,28 +1,33 @@
 'use strict'
-let prefs
+let prefs,appBusy=false
 const bridge=window.chrome.webview
 const send=(...m)=>bridge.postMessage([...m,account?.epoch??0])
 const change=(key,value)=>send('set',key,value)
-function go(name){
+function refreshScreen(name,manual=false){
  if(name==='settings')send('logs','size')
- if(name==='home'&&!prefs.complete)change('complete',true)
  if(name==='providers'&&account.email)send('vault','list','')
- if(['speech','voice','models'].includes(name)&&!prefs.service.pending)send('local','speech','list','')
+ if(['voice','models','speech'].includes(name))send('local','speech','list','')
  if(name==='memory'&&account.email)send('notes','list')
+ if(manual)send('refresh')
+}
+function go(name){
+ if(name==='home'&&!prefs.complete)change('complete',true)
+ if(!prefs.service.pending&&(!appBusy||name==='settings'||name==='memory'))refreshScreen(name)
  mountPage(name)
 }
 function savedKeys(){
- if(!account.email)return note('Sign in under Memory to sync saved API keys.')
+ if(!account.email)return ''
  const rows=prefs.service.saved||[]
  const issue=prefs.service.vaultError
+ const verify=prefs.service.vaultCode==='verification-expired'&&account.email
  const active=providers[prefs.active]
  const save=active&&!['chatgpt','ollama'].includes(active.vendor)?btn('saveKey','Save current key','secondary'):''
- return group('Saved keys',(issue?note(escapeText(issue))+btn('refreshKeys','Retry','secondary'):'')+(rows.map((r,i)=>item(escapeText(r.provider),escapeText(r.destination)+' · '+escapeText(r.model),'<div class="row-actions">'+btn('restoreKey','Restore','secondary',i)+ic('removeKey','Trash2','Remove saved key',i)+'</div>')).join('')||note(issue?'':prefs.service.pending?'Loading saved keys…':'No saved keys loaded.')),save)+note('Verify with a fresh email code before saving, restoring or removing keys. Sign out and back in under Memory to verify again.')
+ return group('Saved keys',(issue?note(escapeText(issue))+(verify?btn('reverify','Verify email','secondary','',account.pending||account.code?'disabled':''):btn('refreshKeys',prefs.service.vaultCode==='key-changed'?'Refresh saved keys':'Retry','secondary')):'')+(rows.map((r,i)=>item(escapeText(r.provider),escapeText(r.destination)+' · '+escapeText(r.model),'<div class="row-actions">'+btn('restoreKey','Restore','secondary',i)+ic('removeKey','Trash2','Remove saved key',i)+'</div>')).join('')||note(issue?'':prefs.service.pending?'Loading saved keys…':'No saved keys loaded.')),save)+note('Use Verify email if you need a fresh code to save, restore or remove a key.')
 }
 function providerPage(){
  return page('Providers','Choose how Dew turns your requests into actions.',
  (prefs.active===null?'':group('Planning model',item(activeName(),providers[prefs.active].name,btn('activate','Change','secondary',prefs.active))))+group('Available providers',providers.map((p,i)=>item(p.name,p.method,'<div class="row-actions">'+btn('activate',p.vendor==='ollama'?'Manage':connected(i)?'Choose model':'Connect','secondary',i)+(connected(i)?ic('disconnect','Unplug','Disconnect '+p.name,i):'')+'</div>',logo(i))).join(''))+
- savedKeys()+note('Cloud planners may receive task text and approved screen context. Voice processing stays on this PC.'))
+ accountGroup('Sign in to sync saved API keys')+savedKeys()+note('Cloud planners may receive task text and approved screen context. Voice processing stays on this PC.'))
 }
 const speechKeys=['turbo','shunya','libra']
 const gb=n=>n<1e9?Math.ceil(n/1e6)+' MB':(n/1e9).toFixed(1)+' GB'
@@ -121,19 +126,23 @@ function settingsPage(){
  item('Clear detailed logs','Basic failure reports are kept separately.',btn('clearLogs','Delete logs','secondary')))+
  group('First launch',item('Introduction','Replay the introduction and adjust your setup.',btn('go','Replay','secondary','welcome'))))
 }
+function accountGroup(label){
+ const a=account
+ const sign=a.clearFailed?'logout':a.retry?'retry':a.code?'verify':a.email?'logout':'otp'
+ const disabled=a.pending||!a.configured?'disabled':''
+ return group('Account',item(escapeText(a.email||label),escapeText(a.message||(!a.configured?'Supabase is unavailable on this installation.':'')),
+ btn(sign,({logout:'Sign out',retry:'Retry',verify:'Enter code',otp:'Sign in'})[sign],'secondary','',disabled)+(a.code?btn('back','Cancel','plain'):sign==='logout'&&a.email&&screenId==='providers'?btn('reverify','Verify email','plain','',disabled):'')))
+}
 function memoryPage(){
  const a=account
- const sign=a.clearFailed||a.email?'logout':a.retry?'retry':a.code?'verify':'otp'
- return page('Memory','Decide what Dew remembers between conversations.',
- group('Account',item(escapeText(a.email||'Sign in to save memories'),escapeText(a.message||(!a.configured?'Supabase is unavailable on this installation.':'')),
- btn(sign,({logout:'Sign out',retry:'Retry',verify:'Enter code',otp:'Sign in'})[sign],'secondary','',a.pending||!a.configured?'disabled':'')+(a.code?btn('back','Cancel','plain'):'')))+
+ return page('Memory','Decide what Dew remembers between conversations.',accountGroup('Sign in to save memories')+
  (!a.email?'':group('Preferences',switcher('remember','Use saved memories','Pause recall and new saves. Your list stays here.'))+
  group('Saved memories',a.notes.map((r,i)=>item(escapeText(r.body),escapeText(r.kind),'<div class="row-actions">'+(a.paused?'':btn('edit','Edit','plain',i))+ic('forget','Trash2','Forget memory '+(i+1),i)+'</div>',badge('Bookmark'))).join('')||note('No memories loaded.'),
  btn('refresh','Refresh','plain')+btn('add',I('Plus')+'Add memory','secondary','',a.paused||a.saving?'disabled':''))+note(escapeText(a.sync||'Changes sync with your Dew account.'))))
 }
 const pages={welcome,tour,provider,planner,speech:speechSetup,finish,home:homePage,providers:providerPage,models:modelsPage,voice:voicePage,memory:memoryPage,settings:settingsPage,help:helpPage}
 function promptValue(title,type,submit,value=''){
- modal(title,'<form><label>'+title+(type==='note'?'<textarea rows="4" maxlength="300" required></textarea>':'<input autocomplete="off" required type="'+type+'">')+'</label><div class="row-end">'+btn('dismiss','Cancel','subtle')+'<button class="primary">Continue</button></div></form>')
+ modal(title,'<form><label>'+title+(type==='note'?'<textarea rows="4" maxlength="300" required></textarea>':'<input autocomplete="off" required type="'+type+'">')+'</label><div class="row-end">'+btn('dismiss','Cancel','subtle','','type="button"')+'<button type="submit" class="primary">Continue</button></div></form>')
  const field=$('textarea,input',sheet)
  field.value=value
  field.focus()
@@ -188,7 +197,7 @@ const actions={
  },
  launch:()=>send('launch'),tour(){tourIndex=0;go('tour')},
  lesson(i){if(i<0)go('welcome');else if(i>=lessons.length)go(prefs.complete?'home':'provider');else{tourIndex=i;mountPage('tour')}},
- provider(i){chosen=i;mountPage('provider',true)},
+ provider(i){modelSearch='';chosen=i;mountPage('provider',true)},
  saveKey(){
   const v=providers[prefs.active].vendor
   confirmAction('Save or replace key?',escapeText(prefs.destinations[v])+' · Encrypt this key in Supabase Vault for your Dew account.','vaultConfirm','','Save')
@@ -196,15 +205,17 @@ const actions={
  },
  restoreKey(i){vaultAction(i,'restore')},removeKey(i){vaultAction(i,'remove')},
  disconnect(i){send('disconnect',providers[i].vendor)},
- activate(i){chosen=i;actions['connect-next']()},
+ activate(i){modelSearch='';chosen=i;actions['connect-next']()},
  'connect-next'(){
   if(providers[chosen].vendor==='ollama')return go('models')
   if(connected(chosen)){plan=0;return go('planner')}
   connect(providers[chosen])
  },
  plan(i){plan=i;mountPage('planner',true)},
+ clearModelSearch(){modelSearch='';$('#model-search').value='';updateModelSearch();$('#model-search').focus()},
  'plan-next'(){
   const p=providers[chosen]
+  if(!prefs.connections[p.vendor]?.[plan])return
   modal('Check screen support',note('Send a generated test image to '+escapeText(prefs.destinations[p.vendor]||p.name)+' using '+escapeText(prefs.connections[p.vendor][plan])+'. No desktop data is sent.'+(p.vendor==='chatgpt'?' This uses Codex.':providers[chosen].vendor==='ollama'?' This runs on this PC.':' API charges may apply.'))+'<div class="row-end">'+btn('dismiss','Cancel','plain')+btn('check','Test and select','primary')+'</div>')
  },
  check(){dismiss();send('planner',providers[chosen].vendor,plan)},
@@ -217,6 +228,7 @@ const actions={
   else change(k,!prefs[k])
  },
  allow(){dismiss();change('drive',true)},
+ reverify:()=>send('account','reverify'),
  otp:()=>promptValue('Email address','email',v=>send('account','otp',v)),
  verify:()=>promptValue('Email code','text',v=>send('account','verify',v)),
  back:()=>send('account','back'),retry:()=>send('account','retry'),logout:()=>send('account','logout'),
@@ -282,7 +294,44 @@ document.addEventListener('change',e=>{
   chooseDownload(i,value)
  }else if(key)change(key,value)
 })
-document.addEventListener('keydown',e=>{if(e.key==='Escape')shell.classList.remove('menu')})
+document.addEventListener('input',e=>{
+ if(e.target.id==='model-search'){modelSearch=e.target.value;updateModelSearch()}
+})
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape')shell.classList.remove('menu')
+ if(e.ctrlKey&&!e.altKey&&!e.shiftKey&&e.code==='KeyR'){
+  e.preventDefault()
+  if(!e.repeat&&prefs&&!appBusy&&!sheet.open&&!account.pending&&!account.code&&!account.saving&&!prefs.service.pending)refreshScreen(screenId,true)
+ }
+})
+const reportPanel=$('#error-report'),reportButton=$('#send-report')
+let reportId='',loadingTimer
+const reportLabels={'restore-key':'Restore key','saved-key':'Saved keys',account:'Dew account',provider:'Provider',speech:'Speech','local-model':'Local model',memory:'Memory',settings:'Settings',app:'Dew'}
+const reportCodes={'verification-expired':'Verification expired','key-changed':'Key changed',network:'Connection failed',unavailable:'Service unavailable',unknown:'Unknown error'}
+function updateReport(report,message){
+ reportPanel.hidden=!report
+ if(!report){reportId='';return}
+ reportId=report.id
+ $('#report-message').textContent=message
+ $('#report-summary').textContent='Dew '+report.version+' · '+reportLabels[report.operation]+' · '+reportCodes[report.code]
+ reportButton.disabled=report.state==='sending'||report.state==='sent'
+ reportButton.textContent={ready:'Send feedback',sending:'Sending…',sent:'Feedback sent',retry:'Retry feedback'}[report.state]
+}
+reportButton.onclick=e=>{if(e.isTrusted&&reportId){reportButton.disabled=true;reportButton.textContent='Sending…';send('feedback','send',reportId)}}
+$('#close-report').onclick=e=>{if(e.isTrusted){send('feedback','dismiss',reportId);reportPanel.hidden=true}}
+$('#report-logs').onclick=e=>{if(e.isTrusted)send('feedback-logs')}
+$('#report-details').onclick=e=>{if(e.isTrusted)send('feedback-form')}
+function showLoading(message){
+ const loading=$('#screen-loading')
+ if(!message){
+  clearTimeout(loadingTimer);loadingTimer=undefined
+  loading.hidden=true;main.removeAttribute('aria-busy')
+ }else{
+  $('span',loading).textContent=message
+  main.setAttribute('aria-busy','true')
+  loadingTimer??=setTimeout(()=>{loading.hidden=false},180)
+ }
+}
 sheet.addEventListener('cancel',e=>{
  e.preventDefault()
  if(sheet.classList.contains('loading'))actions.cancel()
@@ -292,13 +341,31 @@ reduced.addEventListener('change',()=>{park();dew3D.hide();mountPage(screenId,tr
 $('#navOpen').innerHTML=I('Menu')
 bridge.addEventListener('message',({data})=>{
  const old=account
+ const vendor=providers[chosen]?.vendor
+ const previousModels=prefs?.connections?.[vendor]
+ const selected=previousModels?.[plan]
+ appBusy=!!data.busy
  account=data.account
  const models=data.planners||{}
  prefs={mode:3,sound:true,shortcut:0,voice:2,libraDevice:0,service:models,python:data.python,inputStatus:data.inputStatus,libra:data.libra,libraFallback:data.libraFallback,preferred:data.prefs?.planner,...data.prefs,logs:data.logs,detailedLogs:data.prefs?.detailedLogs===true,connections:models.connections||{},destinations:models.destinations||{},
  active:models.active?providers.findIndex(p=>p.vendor===models.active[0]):null,planner:models.active?.[1],installed:data.installed||[],startup:data.startup,drive:data.drive,hotkey:data.hotkey,remember:!!account.email&&!account.paused}
+ updateReport(data.feedback,data.feedbackMessage)
+ const waiting=account.pending?'Checking your Dew account…':
+  account.saving?'Syncing memory…':
+  models.pending&&!models.checking&&!models.progress?
+   (models.speechPending?'Checking speech models…':screenId==='providers'?'Working with saved keys…':
+   screenId==='models'?'Checking local models…':'Loading…'):''
+ showLoading(waiting)
+ if(screenId==='planner'&&!sheet.open&&selected!==undefined){
+  const current=prefs.connections[vendor]||[]
+  if(current.length!==previousModels.length||current.some((name,i)=>name!==previousModels[i])){
+   plan=current.indexOf(selected)
+   mountPage('planner',true)
+  }
+ }
  if(data.chooseProvider){dismiss();lastRevision=models.revision;speech=prefs.voice;go(prefs.complete?'providers':'provider')}
  else if(!screenId){lastRevision=models.revision;speech=prefs.voice;mountPage(prefs.complete?'home':'welcome')}
- else if(old.epoch!==account.epoch){dismiss();mountPage(flow.includes(screenId)?'provider':screenId);if(account.email)actions.refresh()}
+ else if(old.epoch!==account.epoch){dismiss();mountPage(flow.includes(screenId)?'provider':screenId);if(account.email)screenId==='providers'?actions.refreshKeys():actions.refresh()}
  else if(!sheet.open&&['home','settings','memory','voice','providers','models','speech'].includes(screenId)){
   const current=$('.downloading',main)
   if(models.progress&&current&&lastRevision===models.revision){
@@ -309,7 +376,8 @@ bridge.addEventListener('message',({data})=>{
   }
   else if(!models.progress||['models','voice','speech'].includes(screenId))mountPage(screenId,true)
  }
- if(account.code&&!old?.code&&screenId==='memory')actions.verify()
+ if(account.code&&!old?.code&&['memory','providers'].includes(screenId))actions.verify()
+ if(old?.code&&old.pending&&!account.code&&account.email&&screenId==='providers'&&old.epoch===account.epoch)actions.refreshKeys()
  if(models.checking){
   if(!sheet.open||!sheet.classList.contains('loading')){
    dismiss()
@@ -326,17 +394,11 @@ bridge.addEventListener('message',({data})=>{
  if(models.revision!==lastRevision){
   lastRevision=models.revision
   const event=models.event
-  if(event?.error&&!models.inBar){
-   if(models.resume)toast(event.error)
-   else if(['provider','planner','providers'].includes(screenId))modal('Connection issue',note(escapeText(event.error))+btn('dismiss','Back','secondary'))
-   else toast(event.error)
-  }
-  if(event?.action==='repair')toast('Local speech files verified.')
-  if(event?.action==='list'&&screenId==='models')send('local','ollama','list','')
+  if(event?.action==='repair'&&!event.error)toast('Local speech files verified.')
+  if(event?.action==='list'&&!event.error&&screenId==='models')send('local','ollama','list','')
   if(!event?.error&&event?.action==='pull'&&screenId==='speech'&&event.speech===speechKeys[speech]&&installed(speech))actions.finish()
-  if(event?.connected){chosen=providers.findIndex(p=>p.vendor===event.connected);plan=prefs.preferred?.[0]===event.connected?Math.max(0,prefs.connections[event.connected].indexOf(prefs.preferred[1])):0;go('planner')}
+  if(event?.connected){modelSearch='';chosen=providers.findIndex(p=>p.vendor===event.connected);plan=prefs.preferred?.[0]===event.connected?Math.max(0,prefs.connections[event.connected].indexOf(prefs.preferred[1])):0;go('planner')}
   if(event?.selected)go(prefs.complete?'providers':'speech')
  }
- if(data.error)toast(data.error)
 })
 send('ready')

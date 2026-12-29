@@ -303,6 +303,10 @@ label.option{cursor:pointer}
 #bar #options input[type=checkbox]:checked{background:#0966e8}
 #bar #options input[type=checkbox]:before{width:18px;height:18px;top:3px;left:3px}
 #bar #options input[type=checkbox]:checked:before{transform:translateX(18px)}
+#bar-feedback{color:var(--bar-text,#3b5474);padding:4px 0}
+#bar-feedback div{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+#bar-feedback button{font:inherit;font-size:12px;color:inherit;padding:4px 7px;border-radius:8px;border:1px solid var(--sub,#a5b6cd)}
+#bar-feedback button:disabled{opacity:.7}
 </style>
 </head>
 <body>
@@ -328,6 +332,12 @@ label.option{cursor:pointer}
           <select id="oldNote" aria-label="Saved memory to review" style="max-width:100%" hidden></select><div class="option" style="flex-wrap:wrap"><button id="keepOld">Keep first only</button><button id="keepBoth">Keep both</button><button id="skipNote">Skip</button><button id="approveNote">Save</button></div>
         </section>
         <section id="reply" aria-live="polite" aria-atomic="true" hidden></section>
+        <section id="bar-feedback" aria-label="Report an error" hidden>
+          <small id="feedback-summary"></small>
+          <div><button id="feedback-send" aria-live="polite">Send feedback</button>
+          <button id="feedback-logs">Open logs</button><button id="feedback-form">Add details or logs</button>
+          <button id="feedback-dismiss" aria-label="Dismiss report">×</button></div>
+        </section>
         <div id="review" hidden><button id="decline" class="subtle">Decline</button><button id="allow" class="primary">Allow once</button><button id="always" hidden>Always allow for this provider</button></div>
         <div id="field" class="prompt">
           <textarea rows="1" id="draft" placeholder="Type a request…" aria-label="Type a request or a follow-up" maxlength="1800"></textarea>

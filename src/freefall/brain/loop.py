@@ -938,6 +938,9 @@ class Brain:
             and self._pointer_at is not None
         ):
             out.append(self._hit(*self._pointer_at))
+        elif (v == "press" and getattr(self.gate, "visual_desktop", False)
+              and set(a["keys"]) in ({"control", "a"}, {"delete"}, {"forwarddelete"})):
+            out += self._focused()
         elif focus_key or (v == "type" and (getattr(self.gate, "visual_desktop", False)
                                              or any(c in a["text"] for c in " \n\r"))):
             out += self._focused()
@@ -965,6 +968,8 @@ class Brain:
                 self._focus = None
             elif v in ("el_focus", "el_type"):
                 self._focus = a.get("element")
+            elif v == "press" and getattr(self.gate, "visual_desktop", False) and set(a["keys"]) == {"control", "a"}:
+                self._focus = targets[0] if len(targets) == 1 and targets[0].get("role") == "field" else None
             elif v == "type":
                 pass  # typing stays in the focused element
             elif v in ("el_press", "click", "double") or focus_key:
@@ -1741,13 +1746,11 @@ class Brain:
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         visual = getattr(self.gate, "visual_desktop", False)
+        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         if visual:
             self._focus = None
-            self.table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
             if self.table and self.table.frame_seq != frame.seq:
                 self.table = None
-        else:
-            self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False

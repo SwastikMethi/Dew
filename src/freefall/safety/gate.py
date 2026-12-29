@@ -1826,6 +1826,7 @@ class Verdict:
     fast: bool = False  # allowed by the fast path, without a decider call
     safety_rule: str = ""  # local diagnostics only
     target: str = ""
+    navigation: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1873,6 +1874,17 @@ def terra_words(text: str) -> str:
         "को": "ko", "करो": "karo", "करों": "karo", "कर": "kar", "दो": "do",
     }
     return " ".join(translations.get(w, w) for w in re.split(r"[\s,।!?;:.]+", words)).strip()
+
+
+DRAFT_TASK = re.compile(r"\b(?:drafts?|unsent)\b|\b(?:remove|clear|erase|delete) (?:it|that|this|the text)\b")
+
+
+def explicit_send_request(task: str) -> bool:
+    # Text dictated for the draft cannot authorize delivery.
+    instruction = re.split(
+        r"""["“‘']|\b(?:body|subject|saying|says|contain|containing|reads|with the text)\b""", task, maxsplit=1
+    )[0]
+    return len(re.findall(r"\bsend\b|\bsending it to\b", instruction)) == 1
 
 
 def everyday_action(text: str) -> str | None:
@@ -2302,21 +2314,48 @@ class SafetyGate:
         pointer = cmd.verb in ("click", "el_press", "double", "drag") or cmd.args.get("key") == "mouse"
         ripple = self.ripple and self.terra_request is not None
         visual = ripple and self.visual_desktop and frame is not None
+        navigation = False
+        editing_reply = False
         if ripple:
             elements = self._elements(cmd, targets)
+            task = terra_words(self.terra_request)
+            draft = DRAFT_TASK.search(task)
+            field = len(elements) == 1 and elements[0].get("role") == "field" and elements[0].get("enabled") is not False
             if any("secure" in element_role(el).lower() or "password" in element_role(el).lower()
                    or any(el.get(k) for k in ("is_password", "isPassword", "password", "protected"))
                    for el in elements):
                 return Verdict("deny", "protected field", safety_rule="protected")
             if pointer:
                 missing = len(elements) != (2 if cmd.verb == "drag" else 1) or any(not element_name(e) for e in elements)
-                if any(e.get("enabled") is False for e in elements) or (
-                    missing and (not visual or cmd.verb not in ("click", "double", "drag"))
-                ):
-                    return Verdict("deny", "unclear pointer target", safety_rule="target_changed")
-                if missing and (not self.terra_request or risky(terra_words(self.terra_request))
-                                or re.search(r"\b(save|overwrite|replace|close|quit)\b", terra_words(self.terra_request))):
-                    return Verdict("deny", "identify the sensitive target before acting")
+                draft_field = visual and draft and cmd.verb == "click" and field and not element_dialog(elements[0])
+                # Preserve screenshot-only navigation when there is no sensitive intent.
+                visual_only = (visual and cmd.verb in ("click", "double", "drag") and task
+                               and not risky(task) and not draft
+                               and not re.search(r"(save|overwrite|replace|close|quit)", task))
+                if any(e.get("enabled") is False for e in elements) or (missing and not (draft_field or visual_only)):
+                    return Verdict("deny", "refresh unidentified target", safety_rule="target_changed")
+            draft_keys = visual and draft and cmd.verb == "press" and self.keys_down(cmd, held) in (
+                {"control", "a"}, {"delete"}, {"forwarddelete"}
+            )
+            if draft_keys:
+                if (not field or element_dialog(elements[0]) or search_or_address_field(elements[0])
+                        or re.search(r"\b(search|address|recipient|to|cc|bcc|subject)\b", element_name(elements[0]), re.I)):
+                    return Verdict("deny", "verify the draft editor", safety_rule="target_changed")
+                context = ""
+            if len(elements) == 1 and (element_name(elements[0]) or field):
+                el = elements[0]
+                search = (visual and el.get("role") in SINGLE_LINE_ROLES
+                          and element_name(el).strip().casefold() == "search")
+                navigation = (cmd.verb == "press" and self.keys_down(cmd, held) == {"return"}
+                              and not element_dialog(el) and (search_or_address_field(el) or search))
+                if pointer or navigation or cmd.verb in TEXT_VERBS:
+                    context = ""
+                # Reply names both a button and an editor. Only plain editing in the field is exempt.
+                editing_reply = (draft and field and not element_dialog(el)
+                                 and element_name(el).casefold() == "reply"
+                                 and all(n.casefold() == "reply" or not risky(n) for n in element_names(el))
+                                 and (draft_keys or cmd.verb == "click"
+                                      or (cmd.verb in TEXT_VERBS and plain_line(cmd.args["text"]))))
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2324,8 +2363,14 @@ class SafetyGate:
             why = self.fast_allow(cmd, held) if allow_fast and not (ripple and pointer) else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
+            if editing_reply and not command_element(cmd) and under in ("", element_describe(elements[0])):
+                targets = [{"role": "field"}]
+                under = ""
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
+            if (visual and not elements and not under and risky(task)
+                    and (is_focus_key(cmd) or cmd.verb in TEXT_VERBS)):
+                return Verdict("deny", "refresh unidentified focus", safety_rule="target_changed")
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 if (not visual or not self.terra_request or risky(terra_words(self.terra_request))
                         or self.held_keys(held) or (cmd.verb in TEXT_VERBS and not plain_line(cmd.args["text"]))):
@@ -2340,9 +2385,7 @@ class SafetyGate:
                 plain = self.keys_down(cmd, held) <= {"return", "shift"}
                 editor = app if plain and self.platform == "macos" else None
                 field = next((el for el in self._elements(cmd, targets) if return_may_send(el, editor)), None)
-                if (field and visual and field.get("role") in SINGLE_LINE_ROLES
-                        and element_name(field).strip().casefold() == "search" and not element_dialog(field)
-                        and self.keys_down(cmd, held) == {"return"} and not risky(terra_words(self.terra_request))):
+                if navigation:
                     field = None
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
@@ -2379,6 +2422,8 @@ class SafetyGate:
                 element_describe(el) if BACKS_OUT.match(element_name(el)) else self._describe(cmd, "", [el])
                 for el in elements
             )
+        if navigation and v and v.action == "allow":
+            v.navigation = True
         return v or Verdict("allow")
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
@@ -2416,16 +2461,18 @@ class SafetyGate:
             match = re.search(r"\b(close|quit|delete|remove|trash|overwrite|replace|save|send|submit|post)\b", label, re.I)
             if match:
                 action = match[1].lower()
+            elif v.navigation:
+                return None
             elif self.enters_line(cmd) or "space" in keys:
                 intent = re.search(r"\b(send|submit|overwrite|replace|delete|close)\b", task)
                 if intent:
                     if label == "the focused element is unknown":
-                        return Verdict("deny", "clarify the focused control or use a named button")
+                        return Verdict("deny", "refresh unidentified focus", safety_rule="target_changed")
                     action = intent[1]
             elif (not label or re.search(r"\b(ok|yes|confirm|continue)\b", label, re.I)) and re.search(
                 r"\b(send|submit|post|delete|remove|overwrite|replace|close|quit)\b", task
             ) and cmd.verb in ("click", "el_press", "double", "drag", "hold"):
-                return Verdict("deny", "unclear target: use a named control or shortcut")
+                return Verdict("deny", "unclear target: use a named control or shortcut", safety_rule="target_changed")
         if self.ripple and re.search(r"\b(pay|purchase|buy now|transfer funds|password)\b", label, re.I):
             return Verdict("deny", "outside everyday approvals")
         if not action:
@@ -2461,7 +2508,12 @@ class SafetyGate:
                 return Verdict("confirm", "Verify: " + ("recycle" if scope == "file" else scope))
             return Verdict("deny", "Action differs from the requested target")
         missing_action = not re.search(r"\b(?:" + pattern + r")\b", task)
-        ambiguous_request = bool(re.search(r"\b(don['’]?t|not|never|cancel|stop|mat|nahi|nahin|na|dont|no|without|unless|except|instead|maybe|if|or|and)\b", task))
+        explicit_send = self.ripple and action == "send"
+        if explicit_send:
+            missing_action = not explicit_send_request(task)
+        ambiguous_request = bool(re.search(r"\b(don['’]?t|not|never|cancel|stop|mat|nahi|nahin|na|dont|no|without|unless|except|instead|maybe|if|or)\b", task))
+        if not explicit_send and re.search(r"\band\b", task):
+            ambiguous_request = True
         unsupported_action = cmd.verb in ("hold", "double", "drag", "type", "el_type")
         multiple_or_held = cmd.args.get("count", 1) != 1 or bool(self.held_keys())
         if missing_action or ambiguous_request or unsupported_action or multiple_or_held:

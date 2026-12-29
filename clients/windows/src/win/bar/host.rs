@@ -120,7 +120,7 @@ fn expired_diagnostic(name: &str, now: u64) -> bool {
         && stamp.parse::<u64>().is_ok_and(|t| now.saturating_sub(t) >= 7 * 86400)
 }
 
-fn detailed_logs(folder: &std::path::Path, action: &str) -> std::io::Result<u64> {
+pub(super) fn detailed_logs(folder: &std::path::Path, action: &str) -> std::io::Result<u64> {
     use std::os::windows::fs::MetadataExt;
     use std::io::{Error, ErrorKind};
     for path in folder.ancestors() {
@@ -217,6 +217,7 @@ pub(super) struct Host {
     path: PathBuf,
     hotkey: Option<u64>,
     error: String,
+    feedback: feedback::Feedback,
     opened: bool,
     pending_mode: Option<usize>,
     reconnect: bool,
@@ -285,6 +286,7 @@ impl Host {
             logs: Value::Null,
             hotkey: result.as_ref().ok().map(|_| key),
             error: result.err().unwrap_or_default(),
+            feedback: Default::default(),
             opened: false,
             choose_provider: false,
             pending_mode: None,
@@ -544,7 +546,10 @@ impl Host {
             || (view.last["libra"].clone(), view.last["libraFallback"].clone()),
             |voice| (json!(voice.status()), json!(voice.gpu_failed())),
         );
-        let state = json!({"inputStatus":super::super::audio::input_status(),"chooseProvider":self.choose_provider,"logs":self.logs,"libra":libra,"libraFallback":fallback,"python":self.python,"installed":bar.recognizers.iter().enumerate().filter_map(|(i,on)|on.then_some(i)).collect::<Vec<_>>(),"startup":self.startup,"planners":planners,"prefs":self.settings,"account":bar.account.display(),"drive":consent::drive_allowed(),"error":self.error,"hotkey":self.hotkey});
+        let account = bar.account.display();
+        let error = feedback::companion_error(&self.error, &account, &planners);
+        self.feedback.observe(error);
+        let state = json!({"busy":bar.job.is_some() || bar.loading.is_some() || bar.playback.is_some(),"feedback":self.feedback.state(),"feedbackMessage":error.map(|(_,message,_)|message),"inputStatus":super::super::audio::input_status(),"chooseProvider":self.choose_provider,"logs":self.logs,"libra":libra,"libraFallback":fallback,"python":self.python,"installed":bar.recognizers.iter().enumerate().filter_map(|(i,on)|on.then_some(i)).collect::<Vec<_>>(),"startup":self.startup,"planners":planners,"prefs":self.settings,"account":account,"drive":consent::drive_allowed(),"error":self.error,"hotkey":self.hotkey});
         if state != view.last && unsafe { view.page.PostWebMessageAsJson(&HSTRING::from(state.to_string())) }.is_ok() {
             self.choose_provider = false;
             view.last = state
@@ -568,6 +573,19 @@ impl Host {
                 if m[0] == "ready" {
                     self.app.as_mut().unwrap().ready = true
                 } else if m.as_array().and_then(|a| a.last()).and_then(Value::as_u64) == Some(epoch) {
+                    match m[0].as_str() {
+                        Some("feedback") => { self.feedback.action(&m[1], &m[2]); return; }
+                        Some("feedback-form") => { feedback::open_form(bar.hwnd); return; }
+                        Some("feedback-logs") => { feedback::open_logs(); return; }
+                        _ => ()
+                    }
+                    if m[0] == "refresh" {
+                        if bar.job.is_none() && bar.loading.is_none() && bar.playback.is_none() {
+                            self.app.as_mut().unwrap().last = Value::Null;
+                            self.sync(bar);
+                        }
+                        return;
+                    }
                     self.error.clear();
                     match m[0].as_str() {
                         Some("connect" | "disconnect" | "planner" | "local" | "cancel") => {
@@ -594,7 +612,7 @@ impl Host {
                             if let Some(call) = bar.account.vault() {
                                 bar.planners.vault(&m, call)
                             } else {
-                                bar.planners.vault_error = "Reconnect your Dew account under Memory to sync saved keys.".into()
+                                bar.planners.vault_error = "Reconnect your Dew account under Providers to sync saved keys.".into()
                             }
                         }
                         Some("account") => bar
