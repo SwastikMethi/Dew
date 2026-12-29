@@ -2331,7 +2331,7 @@ class SafetyGate:
                 # Preserve screenshot-only navigation when there is no sensitive intent.
                 visual_only = (visual and cmd.verb in ("click", "double", "drag") and task
                                and not risky(task) and not draft
-                               and not re.search(r"(save|overwrite|replace|close|quit)", task))
+                               and not re.search(r"\b(save|overwrite|replace|close|quit)\b", task))
                 if any(e.get("enabled") is False for e in elements) or (missing and not (draft_field or visual_only)):
                     return Verdict("deny", "refresh unidentified target", safety_rule="target_changed")
             draft_keys = visual and draft and cmd.verb == "press" and self.keys_down(cmd, held) in (

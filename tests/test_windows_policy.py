@@ -522,6 +522,7 @@ SEND = {"role": "button", "title": "Send"}
     ("click 5 5", {"role":"button","title":"Search","enabled":False}, "search", "deny"),
     ("click 5 5", {}, "send message", "deny"),
     ("click 5 5", {}, "pay invoice", "deny"),
+    ("click 5 5", {}, "close the window", "deny"),
     ("click 5 5", {}, "shut down", "deny"),
     ("click 5 5", {"role":"button","title":"Send"}, "search", "deny"),
     ("double 10 20", {}, "open shortcut", "allow"),
