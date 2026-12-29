@@ -41,13 +41,14 @@ def good() -> dict:
             d("INSTALLFOLDER", "ProgramFiles64Folder", "Dew"),
             d(BIN, "INSTALLFOLDER", "bin"),
             d("dUI", BIN, "comp~1|companion"),
+            d("dMedia", "dUI", "media"),
             d(BRAIN, "INSTALLFOLDER", "brain"),
             d(PY, BRAIN, "pyth~1|python"),
         ],
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY), c("cUI", "dUI")],
+        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY), c("cUI", "dUI"), c("cMedia", "dMedia")],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
@@ -59,6 +60,10 @@ def good() -> dict:
             f("fEvents", "cUI", "events.js"),
             f("fBar", "cUI", "Terra.html"),
             f("fBarJs", "cUI", "bar.js"),
+            f("fFilm", "cMedia", "film.mp4"),
+            f("fCover", "cMedia", "cover.jpg"),
+            f("fWalkthrough", "cMedia", "walkthrough.mp4"),
+            f("fPoster", "cMedia", "walkthrough.jpg"),
             f("fDew", "cExe", "Dew.exe"),
         ],
         "Shortcut": [
