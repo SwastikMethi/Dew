@@ -86,18 +86,14 @@ def test_esc_twice_during_typing_still_stops_the_run_with_its_own_reason():
 
 
 def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03):
-    """
-    Return). The monitor's callback for one more key runs delay_s after the
-    prompt returned, on the tap thread as on a real Mac, while the backend
-    types 20 characters per chunk, pace_s apart (the event loop is blocked
-    while it posts one). Fake input only."""
+    """Deliver a simulated post-prompt key from another thread during the first typing chunk."""
     script = 'type "' + "x" * 45 + '"\n'
     brain, provider, backend, _ = make(
         script, decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
     )
     brain.executor.live = True
     brain.gate.live = True
-    timers = []
+    delivered = threading.Event()
     holder = {}
 
     async def confirm(cmd, verdict):
@@ -105,29 +101,26 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        # The key is pressed delay_s from now. The timer thread may run late on
-        # a slow machine, so the event carries its intended press time, as the
-        # monitor stamps a real key when the OS delivers it.
-        pressed = time.monotonic() + delay_s
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
-        timers.append(timer)
-        timer.start()
         return True
 
     brain.gate.confirm = confirm
     post = backend.post
 
+    def press_key():
+        # Anchor the simulated press to prompt closure, independent of thread scheduling.
+        holder["monitor"].handle("key_down", keycode, tagged=False, now=brain._answered_t + delay_s)
+        delivered.set()
+
     def paced(event):
         post(event)
-        if event.kind == "unicode":
+        if event.kind == "unicode" and not delivered.is_set():
+            threading.Thread(target=press_key).start()
             time.sleep(pace_s)
+            assert delivered.wait(timeout=5), "monitor did not receive the simulated key"
 
     backend.post = paced
-    try:
-        result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
-    finally:
-        for timer in timers:
-            timer.join()
+    result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
+    assert delivered.is_set()
     return brain, backend, result
 
 
