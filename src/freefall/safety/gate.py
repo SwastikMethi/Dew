@@ -1882,7 +1882,8 @@ DRAFT_TASK = re.compile(r"\b(?:drafts?|unsent)\b|\b(?:remove|clear|erase|delete)
 def explicit_send_request(task: str) -> bool:
     # Text dictated for the draft cannot authorize delivery.
     instruction = re.split(
-        r"""["“‘']|\b(?:body|subject|saying|says|contain|containing|reads|with the text)\b""", task, maxsplit=1
+        r"""["“‘]|(?<!\w)'|'(?!\w)|\b(?:body|subject|saying|says|contain|containing|reads|with the text)\b""",
+        task, maxsplit=1,
     )[0]
     return len(re.findall(r"\bsend\b|\bsending it to\b", instruction)) == 1
 
