@@ -72,9 +72,10 @@ def test_the_release_workflow_refuses_a_tag_for_another_version():
     assert "github.event.pull_request.head.repo.full_name == github.repository" in job.group(1)
     assert "github.event.pull_request.merge_commit_sha || github.sha" in job.group(1)
     assert '"$GITHUB_HEAD_REF" == "release/windows-${want#v}"' in job.group(1)
-    assert text.count("ref: ${{ needs.version.outputs.commit }}") == 3
+    assert text.count("ref: ${{ needs.version.outputs.commit }}") == 2
     assert text.count("TAG: ${{ needs.version.outputs.tag }}") == 2
     assert text.index("commits/refs/tags/$TAG") < text.index("gh release upload")
-    for build in ("appimage", "msi"):
-        m = re.search(rf"(?ms)^  {build}:\n(.*?)(?=^  [\w-]+:\n)", text)
-        assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), f"{build} must need version"
+    assert "appimage" not in text.lower()
+    assert "needs: [version, msi]" in text
+    m = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n)", text)
+    assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), "msi must need version"

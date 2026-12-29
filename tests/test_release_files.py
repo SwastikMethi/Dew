@@ -1,4 +1,4 @@
-"""scripts/ci/release_files.py: only installers, the SBOM and
+"""scripts/ci/release_files.py: only the Windows MSI, the SBOM and
 SHA256SUMS reach a release, and release.yml checks dist/ before uploading it."""
 
 from __future__ import annotations
@@ -27,9 +27,8 @@ def make(dist: Path, names: list[str], sums: dict[str, str] | None = None) -> Pa
 
 
 RELEASE = [
-    "Freefall-linux-x86_64.AppImage",
     "Dew-windows-x64.msi",
-    "freefall-sbom.spdx.json",
+    "dew-sbom.spdx.json",
 ]
 
 
@@ -50,6 +49,8 @@ def test_one_installer_is_enough(tmp_path):
         "freefall-logo-light.png",
         "freefall-hook-talk-small.gif",
         "build.log",
+        "Freefall-linux-x86_64.AppImage",
+        "freefall-sbom.spdx.json",
         "Freefall.dmg",
         "Freefall-macOS.dmg",
         "freefall.rb",
@@ -68,7 +69,7 @@ def test_a_subfolder_fails(tmp_path):
 
 
 def test_no_installer_fails(tmp_path):
-    assert "no installer in the release" in release_files.problems(make(tmp_path / "dist", ["freefall-sbom.spdx.json"]))
+    assert "no installer in the release" in release_files.problems(make(tmp_path / "dist", ["dew-sbom.spdx.json"]))
 
 
 def test_sha256sums_must_match_the_files_exactly(tmp_path):
@@ -107,3 +108,5 @@ def test_release_yml_releases_dist_only_after_the_check():
     for use in ("subject-path: dist/*", 'gh release upload "$TAG" dist/*', 'gh release create "$TAG" dist/*'):
         assert check < job.index(use), use
     assert "path: dist" in job
+    assert "name: release-msi" in job
+    assert "dist/dew-sbom.spdx.json" in job
