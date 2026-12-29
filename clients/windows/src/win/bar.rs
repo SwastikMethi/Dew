@@ -457,9 +457,11 @@ fn bar_display_leaves_english_and_numbers_intact() {
 
 mod terra;
 mod host;
+mod feedback;
 mod planners;
 struct Bar {
     account: super::memory::Account,
+    feedback: feedback::Feedback,
     planners: planners::Planners,
     native: bool,
     view: Option<terra::View>,
@@ -591,6 +593,7 @@ impl Bar {
                 native: false,
                 view: None,
                 account: Default::default(),
+                feedback: Default::default(),
                 planners: Default::default(),
                 hwnd,
                 mic: button(w!("Mic"), MIC)?,
@@ -1055,7 +1058,7 @@ impl Bar {
         if let Some(sender) = self.follow.take() {
             if !self.restore_target(mode == 3) {
                 self.follow = Some(sender);
-                self.notice("Bring the target window forward and try again.");
+                self.task_error("Bring the target window forward and try again.");
                 return;
             }
             if !mic {
@@ -1066,7 +1069,7 @@ impl Bar {
             set(self.status, if mic { "Starting mic" } else { "Starting task" });
             self.layout();
             if sender.send(words).is_err() {
-                self.notice("Session ended. Please retry.");
+                self.task_error("Session ended. Please retry.");
             }
             return;
         }
@@ -1086,12 +1089,12 @@ impl Bar {
         let args = match runner::parse_for_client(&flags, freefall_client_core::consent::drive_allowed()) {
             Ok(args) => args,
             Err(reason) => {
-                self.notice(&reason);
+                self.task_error(&reason);
                 return;
             }
         };
         if !self.restore_target(mode == 3) {
-            self.notice("Bring the target window forward and try again.");
+            self.task_error("Bring the target window forward and try again.");
             return;
         }
         self.expanded = false;
@@ -1182,6 +1185,11 @@ impl Bar {
         self.job = Some((stop, rx, worker));
         unsafe { SetTimer(Some(self.hwnd), 1, 50, None); }
         self.layout();
+    }
+
+    fn task_error(&mut self, text: &str) {
+        set(self.status, "Error");
+        self.notice(text);
     }
 
     fn notice(&mut self, text: &str) {

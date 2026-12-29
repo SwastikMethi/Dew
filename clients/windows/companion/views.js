@@ -11,7 +11,7 @@ function bubbles(){
  return '<div class="beads" aria-hidden="true">'+[[16,32,44],[76,23,18],[87,55,48],[84,42,9],[23,62,19],[10,52,10],[63,14,10],[33,22,13],[68,66,22],[88,26,30],[14,70,9],[91,66,15]].map(([x,y,s],i)=>`<i class="bubble" style="left:${x}%;top:${y}%;--size:${s}px;--lag:-${i*.81}s"></i>`).join('')+'</div>'
 }
 const actorSlot=pose=>`<div class="actor-slot" data-pose="${pose}"></div>`
-const filmBtn=()=>btn('film',I('CirclePlay')+'Watch intro <small>0:17</small>','film-link')
+const filmBtn=()=>btn('film',I('CirclePlay')+'Watch intro <small>1:00</small>','film-link')
 const dots=i=>`<div class="steps" aria-label="Step ${i+1} of 3">${['Provider','Planner','Voice'].map((name,j)=>`<span class="${i===j?'current':j<i?'past':''}"><b>${j<i?I('Check'):j+1}</b>${name}</span>`).join('')}</div>`
 function welcome(){
  return `<div class="intro enter">
@@ -57,9 +57,9 @@ function tour(){
  ${btn('lesson',(tourIndex===2?(prefs.complete?'Done':'Set up Dew'):'Next')+next,'primary',tourIndex+1)}</div></div>`
 }
 function playTour(){const pc=$('#tourPC');putDesk(pc);unmount=demo(pc,tourIndex,null,false)}
-function setupFrame(i,title,desc,body,action,button,disabled=false){
+function setupFrame(i,title,desc,body,action,button,disabled=false,filter=''){
  return `<section class="setup enter">
- <div class="setup-main">${dots(i)}<h1>${title}</h1><p>${desc}</p>
+ <div class="setup-heading">${dots(i)}<h1>${title}</h1><p>${desc}</p>${filter}</div><div class="setup-main">
  <div class="options">${body}</div>
  <div class="footnote">${I('Info')}<span>Cloud planners may receive task text and permitted screen context. Voice stays on this PC.</span></div></div>
  <div class="setup-bottom">${btn('go',I('ArrowLeft')+'Back','plain',['welcome','provider','planner'][i])}
@@ -75,8 +75,11 @@ function provider(){
 function planner(){
  const models=prefs.connections?.[providers[chosen].vendor]||[]
  return setupFrame(1,'Choose a planning model.','Dew checks screen support before use.',
- models.map((name,i)=>choice('plan',i,logo(chosen),escapeText(name),'',plan===i)).join(''),
- 'plan-next','Continue',!models.length)
+ '<div id="model-results" aria-live="polite">'+modelResults()+'</div>',
+ 'plan-next','Continue',!models.length||!models[plan],
+ '<div class="model-search"><input type="search" id="model-search" aria-label="Search models" placeholder="Search models" value="'+escapeText(modelSearch)+'">'+
+ btn('clearModelSearch','Clear','secondary','','id="clear-model-search" '+(modelSearch?'':'disabled'))+'</div>'+
+ '<small class="selected-model">Selected: '+escapeText(models[plan]||'None')+'</small>')
 }
 function speechSetup(){
  const ready=speech===2||installed(speech)
@@ -116,6 +119,6 @@ function select(key,options,value,title,disabled=false){
  return `<div class="select-box"><select data-key="${key}" aria-label="${title}" ${disabled?'disabled':''}>${options.map((s,i)=>`<option value="${i}" ${i===value?'selected':''}>${s}</option>`).join('')}</select>${I('ChevronDown')}</div>`
 }
 function helpPage(){
- return page('Walkthrough','Get to know Dew at your own pace.',`<button class="movie" data-do="film"><img alt="" src="./media/cover.jpg"><span>${I('CirclePlay')}Meet Dew <small>0:17</small></span></button>`+
+ return page('Walkthrough','Get to know Dew at your own pace.',`<button class="movie" data-do="film"><img alt="" src="./media/cover.jpg"><span>${I('CirclePlay')}Meet Dew <small>1:00</small></span></button><button class="movie" data-do="film" data-id="setup"><img alt="" src="./media/walkthrough.jpg"><span>${I('CirclePlay')}Complete setup walkthrough <small>4:04</small></span></button>`+
  group('Get started',btn('tour',badge('CirclePlay')+label('Take the tour','Voice, memory and desktop actions')+chev,'setting link-row')+linkRow('provider','Set up Dew','Provider, planning model and voice','Settings2'))+tryTasks())
 }

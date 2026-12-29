@@ -118,6 +118,13 @@ fn http(project: &Project, method: &str, path: &str, body: Value, bearer: Option
     if path.starts_with("/rest/") {
         headers.push_str("Prefer: return=representation\r\nCache-Control: no-cache\r\n");
     }
+    request_json(&project.host, method, path, body, &headers)
+}
+
+pub(super) const VAULT_VERIFY: u32 = 1001;
+pub(super) const VAULT_CHANGED: u32 = 1002;
+
+pub(super) fn request_json(host: &str, method: &str, path: &str, body: Value, headers: &str) -> Result<Value, u32> {
     let body = if body.is_null() {
         String::new()
     } else {
@@ -135,7 +142,7 @@ fn http(project: &Project, method: &str, path: &str, body: Value, bearer: Option
             0,
         ))?;
         WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000).map_err(unavailable)?;
-        let conn = Handle::new(WinHttpConnect(session.0, &HSTRING::from(&project.host), 443, 0))?;
+        let conn = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
         let req = Handle::new(WinHttpOpenRequest(
             conn.0,
             &HSTRING::from(method),
@@ -171,7 +178,8 @@ fn http(project: &Project, method: &str, path: &str, body: Value, bearer: Option
             ptr::null_mut(),
         )
         .map_err(unavailable)?;
-        if !(200..300).contains(&status) {
+        let vault_error = status == 400 && path == "/rest/v1/rpc/dew_connection";
+        if !(200..300).contains(&status) && !vault_error {
             return Err(status);
         }
         let mut data = Vec::new();
@@ -183,9 +191,13 @@ fn http(project: &Project, method: &str, path: &str, body: Value, bearer: Option
                 break;
             }
             data.extend_from_slice(&buf[..read as usize]);
-            if data.len() > if path.starts_with("/rest/") { 4194304 } else { 65536 } {
-                return Err(0);
+            let limit = if vault_error { 4096 } else if path.starts_with("/rest/") { 4194304 } else { 65536 };
+            if data.len() > limit {
+                return Err(if vault_error { status } else { 0 });
             }
+        }
+        if vault_error {
+            return Err(vault_status(&data));
         }
         if data.is_empty() {
             Ok(Value::Null)
@@ -201,6 +213,23 @@ struct Session {
     access: String,
     refresh: String,
     renew: Instant,
+}
+
+fn vault_status(data: &[u8]) -> u32 {
+    let Ok(body) = serde_json::from_slice::<Value>(data) else { return 400 };
+    match body["message"].as_str() {
+        Some("Verify by email again") => VAULT_VERIFY,
+        Some("Connection changed" | "Connection not found") => VAULT_CHANGED,
+        Some("Sign in again") => 401,
+        _ => 400,
+    }
+}
+
+#[test]
+fn saved_key_error_codes() {
+    assert_eq!(vault_status(br#"{"message":"Verify by email again"}"#), VAULT_VERIFY);
+    assert_eq!(vault_status(br#"{"message":"Connection changed"}"#), VAULT_CHANGED);
+    assert_eq!(vault_status(br#"{"message":"unexpected private details"}"#), 400);
 }
 
 fn email_ok(s: &str) -> bool {
@@ -386,6 +415,11 @@ impl Account {
                     self.restore()
                 }
             }
+            "reverify" if !self.retry && self.challenge.is_empty() => {
+                let Some(session) = &self.session else { return };
+                self.challenge = session.email.clone();
+                self.request(OTP, json!({"email":self.challenge,"create_user":false}));
+            }
             "otp" if self.session.is_none() && !self.retry => {
                 let email = value.trim();
                 if !email_ok(email) {
@@ -526,7 +560,7 @@ pub(super) fn fixture(label: &str) -> Account {
         },
         post: |_, path, body, token| {
             let user = match path {
-                OTP if body["create_user"] == true => return Ok(json!({})),
+                OTP if body["create_user"] == true || (body["create_user"] == false && body["email"] == "a@example.com") => return Ok(json!({})),
                 VERIFY if body["type"] == "email" && body["token"] == "123456" => body["email"].as_str().unwrap(),
                 REFRESH if body["refresh_token"] == "rotate-me" => "a@example.com",
                 "logout?scope=local" if token == Some("native-only") => return Ok(Value::Null),
@@ -554,6 +588,22 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(4));
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    #[test]
+    fn verify_again_in_same_account() {
+        let mut a = fixture("reverify");
+        a.action(OTP, "a@example.com");
+        finish(&mut a);
+        a.action(VERIFY, "123456");
+        finish(&mut a);
+        a.action("reverify", "other@example.com");
+        finish(&mut a);
+        assert_eq!(a.challenge, "a@example.com");
+        a.action(VERIFY, "123456");
+        finish(&mut a);
+        assert_eq!(a.epoch, 1);
+        assert!(a.challenge.is_empty());
+        a.action("logout", "");
     }
     #[test]
     fn guest_and_configuration() {

@@ -115,7 +115,7 @@ if ($Link.Arguments -ne "--companion" -or $BarLink.TargetPath -ne $Want -or $Bar
 if (-not (Test-Path -LiteralPath $DesktopShortcut)) { throw "No Dew desktop shortcut" }
 $DesktopLink = (New-Object -ComObject WScript.Shell).CreateShortcut($DesktopShortcut)
 if ($DesktopLink.TargetPath -ne $Want -or $DesktopLink.Arguments -ne "--companion") { throw "Incorrect Dew desktop shortcut" }
-foreach ($Asset in "app.html","Terra.html","bar.js","events.js","media\film.mp4") {
+foreach ($Asset in "app.html","Terra.html","bar.js","events.js","media\film.mp4","media\walkthrough.mp4","media\cover.jpg","media\walkthrough.jpg") {
     if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "bin\companion\$Asset"))) { throw "Missing $Asset" }
 }
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }

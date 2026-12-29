@@ -50,8 +50,22 @@ function modal(title,content,cls=''){
  sheet.innerHTML=`<div class="dialog-title"><h2 id="modalTitle">${title}</h2>${ic('dismiss','X','Close')}</div>${content}`
  sheet.showModal()
 }
-function film(){
- modal('Meet Dew','<video playsinline autoplay controls aria-label="Dew introduction" poster="./media/cover.jpg"><source src="./media/film.mp4" type="video/mp4"><source src="./media/film.webm" type="video/webm"></video>','film')
+let modelSearch=''
+function film(mode){
+ const setup=mode==='setup'
+ const title=setup?'Complete setup walkthrough':'Meet Dew'
+ const src=setup?'walkthrough':'film'
+ modal(title,'<video playsinline autoplay controls aria-label="'+title+'" poster="./media/'+(setup?'walkthrough.jpg':'cover.jpg')+'"><source src="./media/'+src+'.mp4" type="video/mp4"></video>','film')
+}
+function modelResults(){
+ const models=prefs.connections?.[providers[chosen].vendor]||[]
+ const query=modelSearch.trim().toLowerCase()
+ return models.map((name,i)=>name.toLowerCase().includes(query)?choice('plan',i,logo(chosen),escapeText(name),'',plan===i):'').join('')||
+  note(query?'No models match this search.':'No models available.')
+}
+function updateModelSearch(){
+ $('#model-results').innerHTML=modelResults()
+ $('#clear-model-search').disabled=!modelSearch
 }
 function confirmAction(title,detail,action,id,verb){
  modal(title,`<p>${detail}</p><div class="row-end">${btn('dismiss','Cancel','subtle')}${btn(action,verb,'danger',id)}</div>`)
@@ -92,7 +106,10 @@ function park(){
 }
 function mountPage(dest,keep=false){
  if(!flow.includes(dest)&&!Object.hasOwn(sections,dest))dest='home'
+ const searchFocus=keep&&document.activeElement?.id==='model-search'
+ const position=searchFocus?document.activeElement.selectionStart:0
  const oldTop=main.scrollTop
+ const listTop=keep?$('.setup-main',main)?.scrollTop:0
  const focus=keep&&document.activeElement?.dataset
  unmount();unmount=()=>{};park();dismiss()
  shell.classList.remove('menu')
@@ -103,7 +120,13 @@ function mountPage(dest,keep=false){
  side.innerHTML=rail()
  main.innerHTML=pages[dest]()
  main.scrollTop=keep?oldTop:0
- if(!keep)main.focus({preventScroll:true})
+ const list=$('.setup-main',main)
+ if(list)list.scrollTop=listTop||0
+ if(searchFocus&&$('#model-search')){
+  $('#model-search').focus({preventScroll:true})
+  $('#model-search').setSelectionRange(position,position)
+ }
+ else if(!keep)main.focus({preventScroll:true})
  else if(focus?.do)$$('button',main).find(e=>e.dataset.do===focus.do&&e.dataset.id===focus.id)?.focus({preventScroll:true})
  else if(focus?.key)$$('select',main).find(e=>e.dataset.key===focus.key)?.focus({preventScroll:true})
  if(dest==='tour')playTour()

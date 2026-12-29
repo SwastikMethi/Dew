@@ -30,6 +30,13 @@
   <main id="view" tabindex="-1"></main>
  </div>
 </div>
+<aside id="screen-loading" role="status" hidden><progress aria-label="Loading"></progress><span></span></aside>
+<aside id="error-report" aria-label="Report an error" hidden>
+ <div class="report-title"><strong id="report-message"></strong><button id="close-report" class="plain" aria-label="Dismiss error">×</button></div>
+ <small id="report-summary"></small>
+ <div class="report-actions"><button id="send-report" class="secondary" aria-live="polite">Send feedback</button>
+ <button id="report-logs" class="plain">Open logs</button><button id="report-details" class="plain">Add details or logs</button></div>
+</aside>
 <dialog id="sheet" aria-labelledby="modalTitle"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="parking" hidden><button id="waterDew" aria-label="Say hi to Dew"><span class="figure"></span></button></div>

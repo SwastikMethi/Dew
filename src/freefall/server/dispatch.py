@@ -647,6 +647,7 @@ class SessionBrain(Brain):
                 self.killswitch.trigger("Window controls did not refresh. Check the intended window.")
                 return
         hint = {
+            "target": "Find the intended control in the fresh view. Prefer a named control or a safe navigation shortcut. Never guess or repeat an unidentified click.",
             "typing": "Split typing into chunks of at most 1000 characters. Verify all text before submitting.",
             "control": "Use a different supported method only for the same verified control. "
                        "In Drive only, use press with the fresh ID of the same unique enabled button for a guarded fallback. Never guess coordinates.",

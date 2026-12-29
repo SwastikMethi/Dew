@@ -461,7 +461,48 @@ def test_ripple_policy(monkeypatch, name, verb):
     assert result.action == ("deny" if denied else "allow")
     assert s.request.await_count == int(name == "Send" and not denied)
 
+EMAIL = "Open my Gmail and compose a draft email sending it to myself and it should contain hi this is swastik"
+CHAT = "Open WhatsApp, search for BHAI and send him a message saying hi."
+SEND = {"role": "button", "title": "Send"}
+
+
 @pytest.mark.parametrize("line,field,task,expected", [
+    ("click 5 5", {}, CHAT, "deny"),
+    ("press return", {}, CHAT, "deny"),
+    ('type "hi"', {}, CHAT, "deny"),
+    ("press return", {"role":"field","title":"Search"}, CHAT, "allow"),
+    ("press return", {"role":"field","title":"Message"}, CHAT, "confirm"),
+    ("press #1", SEND, CHAT, "confirm"),
+    ("press #1", SEND, "Open Slack and send a message", "confirm"),
+    ("press #1", SEND, "Open Teams and do not send", "deny"),
+    ("press #1", SEND, "Write a message saying send it", "deny"),
+    ("press #1", SEND, "Send one and send another", "deny"),
+    ("press #1", {"role":"button","title":"Compose"}, EMAIL, "allow"),
+    ('type "me"', {"role":"field","title":"To"}, EMAIL, "allow"),
+    ('type "hello"', {"role":"field","title":"Subject"}, EMAIL, "allow"),
+    ('type "hi this is swastik"', {"role":"field","title":"Body"}, EMAIL, "allow"),
+    ("press return", {"role":"field","title":"Address and search bar"}, "Open Gmail and send an email", "allow"),
+    ("press return", {"role":"field","title":"Search"}, "Open Gmail and send an email", "allow"),
+    ("click 5 5", {"role":"field"}, "Remove that draft message", "allow"),
+    ("click 5 5", {"role":"field","title":"Message"}, "and now remove it", "allow"),
+    ("press ctrl+a", {"role":"field","title":"Message"}, "clear the draft", "allow"),
+    ("press backspace", {"role":"field","title":"Reply"}, "and now remove it", "allow"),
+    ("press backspace", {"role":"button","title":"Delete"}, "and now remove it", "deny"),
+    ("press backspace", {}, "clear the draft", "deny"),
+    ("press backspace", {"role":"field","title":"Search"}, "clear the draft", "deny"),
+    ("press return", {"role":"field","title":"Reply"}, "clear the draft", "deny"),
+    ("press ctrl+a", {"role":"document","title":"Inbox"}, "remove that draft", "deny"),
+    ("click 5 5", {}, "and now remove it", "deny"),
+    ("click 5 5", SEND, "clear the draft", "deny"),
+    ("click 5 5", SEND, EMAIL, "confirm"),
+    ("press #1", SEND, "Compose and send an email", "confirm"),
+    ("press ctrl+enter", {}, EMAIL, "confirm"),
+    ("press alt+s", {}, EMAIL, "confirm"),
+    ("press #1", SEND, "Draft an email", "deny"),
+    ("press #1", SEND, "Draft an email and do not send it", "deny"),
+    ("press #1", SEND, 'Draft an email saying "send it"', "deny"),
+    ("press #1", {"role":"button","title":"Delete"}, EMAIL, "deny"),
+    ("click 5 5", {}, EMAIL, "deny"),
     ("press return", {"role":"field","title":"Address and search bar"}, "search", "allow"),
     ("press return", {"role":"field","title":"Message"}, "send message", "confirm"),
     ("press return", {"role":"field","title":"Message"}, "search", "deny"),
@@ -508,7 +549,7 @@ def test_ripple_context(monkeypatch, line, field, task, expected):
                         held=set(), state={}, typed_line=gate.TypedLine(), cmd_id="c_1",
                         label=AsyncMock(), request=AsyncMock(return_value=True),
                         emit=AsyncMock(), trace_bar=Mock())
-    g = WireGate(s, FakeDecider({"risk": 0}))
+    g = WireGate(s, None if field.get("title") == "Reply" else FakeDecider({"risk": 0}))
     from freefall.types import Frame
     s.capture_mode, s.target_app, s.local = "screen", None, False
     g.terra_request = task
@@ -523,6 +564,8 @@ def test_ripple_context(monkeypatch, line, field, task, expected):
     if line.startswith("drag"):
         targets.append(dict(role="row", title="Archive"))
     v = asyncio.run(g.assess(cmd, screen, targets=targets))
+    if not field and task == CHAT:
+        assert v.safety_rule == "target_changed"
     result = asyncio.run(g.finalize(cmd, v))
     assert result.action == ("deny" if expected == "deny" else "allow")
     assert s.request.await_count == int(expected == "confirm")

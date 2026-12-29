@@ -46,6 +46,10 @@ REQUIRED_FILES = (
     "LICENSE.txt",
     r"bin\companion\app.html",
     r"bin\companion\events.js",
+    r"bin\companion\media\film.mp4",
+    r"bin\companion\media\cover.jpg",
+    r"bin\companion\media\walkthrough.mp4",
+    r"bin\companion\media\walkthrough.jpg",
     r"bin\companion\Terra.html",
     r"bin\companion\bar.js",
 )

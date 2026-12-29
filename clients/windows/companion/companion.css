@@ -461,3 +461,44 @@ dialog .select-box select[data-key=downloadDevice]{width:100%;max-width:none}
 .repair-files{border:0;margin:0;padding:0}
 .repair-files label{display:flex;align-items:center;gap:8px;padding:9px 0;cursor:pointer}
 .repair-files input{flex:none;width:16px;height:16px;margin:0;accent-color:#086bff}
+
+.setup{height:100%;min-height:0;padding-bottom:12px}
+.setup-heading{flex:none;padding-top:10px}
+.setup-main{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;margin:0;padding:0 4px 12px;scrollbar-width:thin}
+.setup-main .options{margin-top:12px}
+.setup-bottom{flex:none;padding-top:10px;background:white}
+.model-search{display:flex;align-items:center;gap:8px;margin:10px 0 4px}
+.model-search input{min-width:0;flex:1;padding:9px 12px;font:inherit;border:1px solid #b6cde3;border-radius:9px}
+.selected-model{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#model-results{display:grid;gap:8px}
+#screen-loading,#error-report{position:fixed;z-index:71;background:white;color:#173556;box-shadow:0 6px 30px #23487a40;border:1px solid #d2dfee;border-radius:14px;padding:10px 14px;right:16px;width:min(430px,calc(100vw - 32px))}
+#screen-loading{top:12px;pointer-events:none}
+#screen-loading progress{height:7px;width:70px;margin-right:8px;accent-color:#126eff}
+#error-report{top:55px;max-height:60vh;overflow:auto}
+.report-title,.report-actions{display:flex;align-items:center;gap:5px;justify-content:space-between}
+.report-title strong{overflow-wrap:anywhere}
+.report-title button{font-size:20px;padding:2px 7px}
+.report-actions{flex-wrap:wrap;justify-content:flex-start;margin-top:6px}
+@media(prefers-reduced-motion:reduce){#screen-loading progress{visibility:hidden;width:0;margin:0}}
+
+.setup-main .options,#model-results{grid-template-columns:minmax(0,1fr)}
+.setup-main .option{min-width:0;white-space:normal}
+.setup-main .option:focus-visible{outline-offset:-3px}
+@media(max-height:540px){
+ .setup{padding-block:0 6px}
+ .setup-heading{padding-top:2px}
+ .setup-heading .steps{margin-bottom:6px}
+ .setup-heading h1{font-size:22px;line-height:1.15;margin:0}
+ .setup-heading p{font-size:13px;line-height:1.3;margin:3px 0}
+ .setup-main .option{padding-block:7px}
+ .setup-main .options{margin-top:6px}
+ .setup-bottom{padding-top:5px}
+ .setup-bottom button{padding-block:6px;min-height:32px}
+ .model-search{margin-block:4px}
+ .model-search input{padding:6px 10px}
+}
+@media(max-height:420px){
+ .setup-heading .steps{display:none}
+ .setup-bottom .later{order:0;width:auto}
+ .setup-bottom button{font-size:12px;padding-inline:5px}
+}
