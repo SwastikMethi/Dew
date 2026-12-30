@@ -259,6 +259,9 @@ def test_doctor_with_a_hostile_path_runs_nothing(tmp_path, monkeypatch):
 def test_login_status_is_a_category_never_the_output(rc, out, expected):
     run = lambda argv: SimpleNamespace(returncode=rc, stdout=out, stderr="")  # noqa: E731
     assert chatgpt.login_status("/x/codex", run) == expected
+
+
+def test_missing_login_status_is_unknown():
     assert chatgpt.login_status("/x/codex", lambda argv: None) == "unknown"
 
 
@@ -393,6 +396,9 @@ def test_mcp_list_that_cannot_be_read_stops_the_launch(codex, monkeypatch, mode)
 def test_mcp_names_are_all_or_nothing(stdout, rc):
     run = lambda argv: SimpleNamespace(returncode=rc, stdout=stdout, stderr="")  # noqa: E731
     assert chatgpt.mcp_server_names("/x/codex", run) is None
+
+
+def test_mcp_distinguishes_missing_output_from_an_empty_list():
     assert chatgpt.mcp_server_names("/x/codex", lambda argv: None) is None
     ok = lambda argv: SimpleNamespace(returncode=0, stdout="[]", stderr="")  # noqa: E731
     assert chatgpt.mcp_server_names("/x/codex", ok) == []

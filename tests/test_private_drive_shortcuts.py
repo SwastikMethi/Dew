@@ -41,6 +41,9 @@ def test_private_drive_refuses_system_shortcuts_and_screenshots(keys):
 @pytest.mark.parametrize("keys", ["cmd+3", "cmd+shift+6", "cmd+v", "cmd+c", "shift+3", "cmd+shift+t", "return"])
 def test_ordinary_shortcuts_still_run(keys):
     assert not private_drive_shortcut(press(keys), "macos"), keys
+
+
+def test_typing_a_shortcut_is_not_pressing_it():
     assert not private_drive_shortcut(parse_line('type "cmd+shift+3"', width=100, height=100), "macos")
 
 

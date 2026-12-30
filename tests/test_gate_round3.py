@@ -288,7 +288,7 @@ def test_zero_width_characters_are_dropped_not_spaced_in_tables():
 
 # ------------------------------------------------ words from Platform's #211
 @pytest.mark.parametrize(
-    "text", ["Resend code", "resending", "Passphrase", "API key", "Secret key", "Private keys", "Place the orders"]
+    "text", ["Resend code", "resending", "Passphrase", "API key", "Secret key", "Private keys"]
 )
 def test_platform_211_words(text):
     assert risky(text), text

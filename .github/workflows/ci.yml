@@ -52,8 +52,12 @@ jobs:
           make ci-schema
           .venv/bin/python -m pytest -p no:cacheprovider tests/bench/everyday_requests
 
-  python:
-    name: python-windows
+  python-tests:
+    name: python-windows (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [backend, safety]
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -63,13 +67,28 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install backend and speech test dependencies
         run: python -m pip install --disable-pip-version-check -e ".[dev]"
       - name: Test backend, safety, speech and recovery
-        run: python -m pytest -p no:cacheprovider --ignore=tests/bench/everyday_requests
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          safety=(tests/test_gate_backtracking.py tests/test_gate_parity_fixture.py tests/test_gate_never_laxer.py)
+          if [[ "$SUITE" == safety ]]; then
+            python -m pytest -p no:cacheprovider "${safety[@]}"
+          else
+            python -m pytest -p no:cacheprovider --ignore=tests/bench/everyday_requests "${safety[@]/#/--ignore=}"
+          fi
 
-  rust:
-    name: rust-windows
+  rust-tests:
+    name: rust-windows (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [client, gate]
     runs-on: windows-latest
     timeout-minutes: 50
     defaults:
@@ -79,25 +98,44 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ matrix.suite }}-${{ hashFiles('clients/Cargo.lock') }}
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+      - name: Test Rust safety gate
+        if: matrix.suite == 'gate'
+        run: rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-gate -- --test-threads=1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: matrix.suite == 'client'
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Prepare Windows client and local test backend
+        if: matrix.suite == 'client'
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
           python -m pip install --disable-pip-version-check -e ".[dev]"
           echo "FREEFALL_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       - name: Check Windows and shared Rust crates
+        if: matrix.suite == 'client'
         run: rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --exclude freefall-linux --all-targets -- -D warnings
       - name: Build Dew and test client, protocol and safety
+        if: matrix.suite == 'client'
         run: |
           rustup run "$RUST_TOOLCHAIN" cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows --bins
-          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml --workspace --exclude freefall-linux -- --test-threads=1
+          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml --workspace --exclude freefall-linux --exclude freefall-gate -- --test-threads=1
       - name: Exercise Terra controls and consent in WebView2
+        if: matrix.suite == 'client'
         run: |
           rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --lib terra_bridge -- --ignored --test-threads=1 | tee bridge.log
           grep -q '1 passed' bridge.log
       - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
+        if: matrix.suite == 'client'
         env:
           FREEFALL_WINDOWS_E2E: "1"
         # One process per test, as the client runs: win::init and win::backends
@@ -111,6 +149,28 @@ jobs:
             echo "== $t"
             e2e --exact "$t" --test-threads=1 --nocapture
           done
+
+  python:
+    name: python-windows
+    needs: python-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.python-tests.result }}
+
+  rust:
+    name: rust-windows
+    needs: rust-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.rust-tests.result }}
 
   gitleaks:
     name: gitleaks

@@ -238,7 +238,7 @@ SECOND_REVIEW_NAMES = [
 SENSITIVE_NAMES = REVIEW_NAMES + SECOND_REVIEW_NAMES + [n for names in LANGUAGE_NAMES.values() for n in names]
 
 
-@pytest.mark.parametrize("name", SENSITIVE_NAMES)
+@pytest.mark.parametrize("name", list(dict.fromkeys(SENSITIVE_NAMES)))
 def test_sensitive_names_in_every_language_take_the_normal_path(name):
     assert not fast_name_ok(name)
     for key in ("title", "placeholder", "help", "id"):
