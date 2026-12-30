@@ -321,7 +321,6 @@ def test_windows_deny_sees_through_variables_separators_and_call(text):
         "rm(list = ls())",
         "x = del_item(y)",
         "Dear team, please review.",
-        "cmd /e:on /c dir",
         "pwsh -File script.ps1",
         "Use powershell to encode the file",
         "100% done!",

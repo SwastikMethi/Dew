@@ -144,14 +144,14 @@ def test_downloaded_picks_a_ready_model_other_than_the_configured_one(monkeypatc
     assert local_speech.downloaded() is None
 
 
-def test_the_app_side_contract_is_in_the_protocol_doc():
+def test_the_app_side_contract_is_in_the_protocol_schema():
+    import json
     from pathlib import Path
 
-    # docs/ is the dev repo's; the public tree's docs/ is the website.
-    path = Path(__file__).resolve().parents[1] / "docs" / "PROTOCOL.md"
-    if not path.is_file():
-        pytest.skip("no docs/PROTOCOL.md in this tree")
-    assert "speech_fallback" in path.read_text(encoding="utf-8")
+    path = Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json"
+    definitions = json.loads(path.read_text(encoding="utf-8"))["$defs"]
+    assert definitions["Error"]["properties"]["speech_fallback"]["type"] == "boolean"
+    assert definitions["InputTextAppend"]["properties"]["spoken"]["type"] == "boolean"
 
 
 # ---------------------------------------------- the app's on-device transcript

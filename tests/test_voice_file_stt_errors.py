@@ -123,6 +123,9 @@ def test_a_200_transcript_runs_the_task(tmp_path, monkeypatch, capsys):
 )
 def test_failure_reasons_are_short_and_never_the_response_text(exc, reason):
     assert stt_failure_reason(exc) == reason
+
+
+def test_transcription_failure_is_a_runtime_error():
     assert issubclass(TranscriptionFailed, RuntimeError)
 
 

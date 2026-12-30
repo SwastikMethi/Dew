@@ -701,36 +701,6 @@ def test_instant_commands_never_open_live_while_voice_stays_local():
     assert [e for e in sent if e["type"] == "live.state"][-1]["data"]["on"] is False
 
 
-I18N = Path(__file__).resolve().parents[1] / "docs" / "i18n"  # dev repo only, not exported
-
-
-@pytest.mark.skipif(not I18N.is_dir(), reason="translated quick starts live in the dev repo docs/")
-@pytest.mark.parametrize("code", ["es", "fr", "de", "pt-BR", "ar", "hi", "zh", "ja", "ko", "ru"])
-def test_translated_quick_starts_match_the_product(code):
-    import re
-
-    text = (I18N / f"{code}.md").read_text()
-    assert f"--stt-language {code}" in text and "Voice stays on this Mac" in text
-    assert "Settings > Voice > Language >" in text and "(../voice.md)" in text and "Esc" in text
-    assert "make app" in text and "dry run" in text
-    request = re.search(r'--text "([^"]+)"', text).group(1)
-    assert asyncio.run(LocalDecider().decide([dq.addressed_to_agent()], text=request))[0].probability > 0.5
-    name = re.search(r"Language > ([A-Za-z ()]+?)[.。]", text).group(1)
-    assert name in {
-        "Spanish",
-        "French",
-        "German",
-        "Portuguese (Brazil)",
-        "Arabic",
-        "Hindi",
-        "Chinese",
-        "Japanese",
-        "Korean",
-        "Russian",
-    }
-    assert f"[{code}.md]({code}.md)" in (I18N / "README.md").read_text()
-
-
 def test_session_created_reports_whether_voice_stays_local():
     """The app says "your voice stays on this Mac" only when its brain says so."""
     from jsonschema import Draft202012Validator

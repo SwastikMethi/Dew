@@ -61,6 +61,9 @@ def test_a_windows_or_linux_client_button_is_recorded_and_replayed():
 @pytest.mark.parametrize("status", ["asked", "stopped", "error", "timeout", "unverified", "max_turns"])
 def test_only_successful_nonempty_tasks_are_candidates(status):
     assert search().candidate(status) is None
+
+
+def test_empty_successful_tasks_are_not_candidates():
     assert Recording("work", "FixtureApp").candidate("done") is None
 
 

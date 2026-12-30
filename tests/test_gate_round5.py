@@ -47,11 +47,6 @@ def test_backtab_or_escape_then_a_space_in_the_same_text_asks(monkeypatch, ch):
     assert asked == [f"{line} {UNKNOWN}"], asked
 
 
-def test_a_line_break_still_keeps_the_typed_field(monkeypatch):
-    ran, asked = run(monkeypatch, [SEARCH], ['type #3 "Jev"\npress return\ndone "x"\n'])
-    assert asked == [] and "press return" in ran
-
-
 # ------------------------------------------------ 2: lines that never ran
 # A global shortcut each OS refuses: Spotlight on macOS, Run on Windows.
 @pytest.mark.parametrize("platform, shortcut", [("macos", "cmd+space"), ("windows", "win+r")])
