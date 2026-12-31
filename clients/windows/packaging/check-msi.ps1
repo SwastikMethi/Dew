@@ -58,6 +58,7 @@ if (Get-AppsEntry) { throw "Dew is already installed on this machine; this check
 Write-Host "install"
 Invoke-Msiexec @("/i", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'install.log')`"")
 
+# An asynchronous report cannot fail setup, so the exit code alone cannot catch a silent-mode regression.
 if (Select-String -LiteralPath (Join-Path $Logs "install.log") -Pattern 'Action start .*: ReportInstall\.') {
   throw "Silent installation attempted to report an install"
 }

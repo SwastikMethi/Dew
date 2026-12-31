@@ -105,6 +105,7 @@ def test_setup_helper_posts_once_without_identifiers_or_retries(tmp_path):
             assert self.path == "/metrics"
             assert self.headers.get_content_type() == "application/json"
             received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            # A 307 preserves POST. Following it would count the same installation twice.
             self.send_response(307)
             self.send_header("Location", "/metrics")
             self.end_headers()

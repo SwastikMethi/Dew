@@ -87,6 +87,8 @@
     <Binary Id="InstallReport" SourceFile="$(var.InstallReport)" />
     <CustomAction Id="ReportInstall" BinaryRef="InstallReport" Return="asyncNoWait"
                   ExeCommand="[DewInstallKind] $(var.Version)" />
+    <!-- Require the full UI and its license checkbox so setup only reports
+         after showing the notice. Maintenance and resumed runs would inflate totals. -->
     <InstallUISequence>
       <Custom Action="ReportInstall" After="ExecuteAction"
               Condition="UILevel = 5 AND LicenseAccepted = 1 AND NOT (Installed OR REINSTALL OR REMOVE OR PATCH OR UPGRADINGPRODUCTCODE OR RESUME)" />

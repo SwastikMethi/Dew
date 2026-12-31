@@ -290,6 +290,8 @@ Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stag
 $LicenseText = [IO.File]::ReadAllText((Join-Path $Root "LICENSE"))
 if (-not (Test-Ascii $LicenseText)) { throw "LICENSE must be ASCII for the RTF license page" }
 $LicenseRtf = Join-Path $Out "license.rtf"
+# Show the notice before installation even for direct MSI downloads.
+# Prepend it only to the dialog so the installed LICENSE.txt stays verbatim.
 $Notice = "\b Installation counts\b0\par After a successful install or upgrade, setup automatically sends Dew's version and whether this was a new install or an upgrade to getdew.pages.dev. Your Dew activity logs stay on this device.\par https://getdew.pages.dev/privacy#counts\par\par "
 $Body = $LicenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}') -replace "`r?`n", "\par`r`n"
 [IO.File]::WriteAllText($LicenseRtf, "{\rtf1\ansi\deff0{\fonttbl{\f0 Tahoma;}}\f0\fs16 " + $Notice + $Body + "}", [Text.Encoding]::ASCII)
