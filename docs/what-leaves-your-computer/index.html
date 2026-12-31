@@ -11,13 +11,15 @@
 <main class="wrap">
   <nav><a href="https://github.com/SwastikMethi/Dew">Dew on GitHub</a> | <a href="https://github.com/SwastikMethi/Dew/blob/main/clients/windows/README.md#terra-bar-with-local-speech">Windows setup</a> | <a href="https://github.com/SwastikMethi/Dew/issues">Dew Issues</a></nav>
   <p><strong>Dew archive.</strong> This article uses the current name for the original Freefall project as it stood in December 2026. For Dew, use Windows setup above.</p>
+  <!-- Keep the Windows exception visible here because the archived Mac guidance only covers app activity. -->
+  <p><strong>Windows setup from 0.3.16.</strong> After a successful interactive install or upgrade, setup automatically reports the version and installation type to getdew.pages.dev. Cloudflare sees the connection IP. The <a href="https://getdew.pages.dev/privacy#counts">daily totals</a> contain no IP addresses, identifiers or activity logs.</p>
 <article>
   <h1>What leaves your computer</h1>
   <p class="dateline">Updated 15 Dec 2026. Describes the code on the main branch on that date.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
-    <p>Dew sends three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. There is no telemetry: nothing goes to Dew's authors, and timing logs stay on your Mac. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
+    <p>The archived Mac app can send three kinds of data to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. Timing logs stay on your Mac. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
   </div>
 
   <h2>The three kinds of data</h2>
@@ -70,7 +72,7 @@
 
   <h2>What never leaves</h2>
   <ul>
-    <li><b>Telemetry.</b> There is none. Timing logs are written locally under <code>runs/</code>.</li>
+    <li><b>Runtime diagnostics.</b> Timing logs are written locally under <code>runs/</code>.</li>
     <li><b>Your API keys,</b> except to the provider they belong to. The app stores them in your login Keychain and hands them only to the local brain process it starts. They are never written to files or logs, and provider errors that echo a key back are scrubbed.</li>
     <li><b>Password field values.</b> They are never read from the accessibility tree.</li>
   </ul>
@@ -85,7 +87,7 @@
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Does Dew have telemetry?</h3>
-  <p>No. Dew sends nothing to its authors. Timing logs stay on your Mac. Data goes only to the model providers you configure.</p>
+  <p>Timing logs stay local. The Windows installer reports successful installs and upgrades as described above.</p>
   <h3>Can Dew run with nothing leaving my Mac?</h3>
   <p>Yes: use a local planner model, the offline <code>local</code> decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default.</p>
   <h3>Where are my API keys stored?</h3>

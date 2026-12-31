@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.3.15",
+  [string] $Version = "0.3.16",
   [string] $WixVersion = "5.0.2",
   [switch] $AllowUnconfigured
 )
@@ -290,8 +290,11 @@ Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stag
 $LicenseText = [IO.File]::ReadAllText((Join-Path $Root "LICENSE"))
 if (-not (Test-Ascii $LicenseText)) { throw "LICENSE must be ASCII for the RTF license page" }
 $LicenseRtf = Join-Path $Out "license.rtf"
+# Show the notice before installation even for direct MSI downloads.
+# Prepend it only to the dialog so the installed LICENSE.txt stays verbatim.
+$Notice = "\b Installation counts\b0\par After a successful install or upgrade, setup automatically sends Dew's version and whether this was a new install or an upgrade to getdew.pages.dev. Your Dew activity logs stay on this device.\par https://getdew.pages.dev/privacy#counts\par\par "
 $Body = $LicenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}') -replace "`r?`n", "\par`r`n"
-[IO.File]::WriteAllText($LicenseRtf, "{\rtf1\ansi\deff0{\fonttbl{\f0 Tahoma;}}\f0\fs16 " + $Body + "}", [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText($LicenseRtf, "{\rtf1\ansi\deff0{\fonttbl{\f0 Tahoma;}}\f0\fs16 " + $Notice + $Body + "}", [Text.Encoding]::ASCII)
 
 # Nothing in the package may name the checkout or the stage folder: fail the
 # build if any file does. The cargo home (the build user's profile) is checked
@@ -333,6 +336,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
 }
 $Wix = Join-Path $Tools "wix.exe"
 $Msi = Join-Path $Out "Dew-$Version-x64.msi"
+# Embed the helper in the MSI only. No service or installed reporting binary.
+$InstallReport = Join-Path $Out "InstallReport.exe"
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /reference:System.Net.Http.dll "/out:$InstallReport" (Join-Path $Here "InstallReport.cs")
+if ($LASTEXITCODE -ne 0) { throw "cannot compile the installer report" }
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
@@ -342,7 +349,7 @@ try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
   & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -d "DewIcon=$(Join-Path $Root 'clients\windows\terra\dew.ico')" -o $Msi
+    -d "InstallReport=$InstallReport" -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -d "DewIcon=$(Join-Path $Root 'clients\windows\terra\dew.ico')" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {
   Pop-Location

@@ -17,7 +17,7 @@
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Dew-0.3.15-x64.msi
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Dew-0.3.16-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
@@ -57,6 +57,11 @@ if (Get-AppsEntry) { throw "Dew is already installed on this machine; this check
 
 Write-Host "install"
 Invoke-Msiexec @("/i", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'install.log')`"")
+
+# An asynchronous report cannot fail setup, so the exit code alone cannot catch a silent-mode regression.
+if (Select-String -LiteralPath (Join-Path $Logs "install.log") -Pattern 'Action start .*: ReportInstall\.') {
+  throw "Silent installation attempted to report an install"
+}
 
 $Entry = @(Get-AppsEntry)
 if ($Entry.Count -ne 1) { throw "Apps and features: expected one Dew entry, found $($Entry.Count)" }
