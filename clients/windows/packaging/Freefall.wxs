@@ -2,7 +2,7 @@
   Dew for Windows: the client binary and the bundled brain (python.org's
   signed embeddable CPython with the brain and its pinned dependencies). WiX
   Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
-  files and passes the three variables below.
+  files and passes the variables below.
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
   entry opens Dew and a second entry launches its floating bar. The installer shows the license, progress, and a last page that says
   where Dew went and how to start it. Apps and features lists it.
@@ -78,6 +78,19 @@
     <!-- License, progress and a last page. The last page names the folder,
          set at run time so [INSTALLFOLDER] is the real one. -->
     <ui:WixUI Id="WixUI_Minimal" />
+
+    <!-- Classify in the client UI before the old version is removed. Only a
+         successful ExecuteAction can reach the asynchronous, user-context EXE. -->
+    <Property Id="DewInstallKind" Value="fresh_install" />
+    <SetProperty Id="DewInstallKind" Value="upgrade" After="FindRelatedProducts"
+                 Sequence="ui" Condition="WIX_UPGRADE_DETECTED" />
+    <Binary Id="InstallReport" SourceFile="$(var.InstallReport)" />
+    <CustomAction Id="ReportInstall" BinaryRef="InstallReport" Return="asyncNoWait"
+                  ExeCommand="[DewInstallKind] $(var.Version)" />
+    <InstallUISequence>
+      <Custom Action="ReportInstall" After="ExecuteAction"
+              Condition="UILevel = 5 AND LicenseAccepted = 1 AND NOT (Installed OR REINSTALL OR REMOVE OR PATCH OR UPGRADINGPRODUCTCODE OR RESUME)" />
+    </InstallUISequence>
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
                  Value="Dew is installed in [INSTALLFOLDER]. Open Dew or Dew Bar from the Start menu."

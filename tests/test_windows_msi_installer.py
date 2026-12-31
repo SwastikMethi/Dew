@@ -10,12 +10,15 @@ check all of that and remove it (check-msi.ps1). These tests read the files;
 the MSI is built and installed on Windows in CI.
 """
 
+import json
 import os
 import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -71,6 +74,70 @@ def test_the_installer_has_pages_and_says_where_freefall_went():
     assert last.get("Sequence") == "ui" and last.get("After") == "CostFinalize"
     assert "[INSTALLFOLDER]" in last.get("Value") and "Start menu" in last.get("Value")
     assert len(last.get("Value")) <= 120, "the last page has room for about three short lines"
+
+
+def test_setup_reports_success_only_after_interactive_install():
+    pkg = wxs().find(f"{W}Package")
+    kind = pkg.find(f"{W}Property[@Id='DewInstallKind']")
+    assert kind.get("Value") == "fresh_install"
+    upgrade = pkg.find(f"{W}SetProperty[@Id='DewInstallKind']")
+    assert upgrade.get("Value") == "upgrade" and upgrade.get("Condition") == "WIX_UPGRADE_DETECTED"
+    assert upgrade.get("After") == "FindRelatedProducts" and upgrade.get("Sequence") == "ui"
+    action = pkg.find(f"{W}CustomAction[@Id='ReportInstall']")
+    assert action.get("Return") == "asyncNoWait" and action.get("BinaryRef") == "InstallReport"
+    assert action.get("ExeCommand") == "[DewInstallKind] $(var.Version)"
+    (step,) = pkg.findall(f".//{W}Custom[@Action='ReportInstall']")
+    assert step in pkg.find(f"{W}InstallUISequence") and step.get("After") == "ExecuteAction"
+    assert step.get("Condition") == (
+        "UILevel = 5 AND LicenseAccepted = 1 AND NOT "
+        "(Installed OR REINSTALL OR REMOVE OR PATCH OR UPGRADINGPRODUCTCODE OR RESUME)"
+    )
+    assert "https://getdew.pages.dev/privacy#counts" in SCRIPT and "$Notice + $Body" in SCRIPT
+    assert "Silent installation attempted to report" in CHECK
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="compiles the Windows setup helper")
+def test_setup_helper_posts_once_without_identifiers_or_retries(tmp_path):
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/metrics"
+            assert self.headers.get_content_type() == "application/json"
+            received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(307)
+            self.send_header("Location", "/metrics")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        source = (PKG / "InstallReport.cs").read_text(encoding="utf-8")
+        endpoint = "https://getdew.pages.dev/metrics"
+        assert source.count(endpoint) == 1 and "WindowsBuiltInRole.Administrator" in source
+        # CI can run as administrator. Test only a loopback copy, including on elevated runners.
+        source = source.replace(endpoint, f"http://127.0.0.1:{server.server_port}/metrics")
+        source = source.replace("if (user.IsInRole(WindowsBuiltInRole.Administrator)) return;", "")
+        cs = tmp_path / "TestReport.cs"
+        cs.write_text(source, encoding="utf-8")
+        exe = tmp_path / "TestReport.exe"
+        compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run(
+            [compiler, "/nologo", "/reference:System.Net.Http.dll", f"/out:{exe}", cs], check=True, timeout=30
+        )
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for event, version in (
+                ("fresh_install", "0.3.16"),
+                ("upgrade", "0.3.16"),
+                ("repair", "0.3.16"),
+                ("upgrade", "invalid"),
+            ):
+                subprocess.run([exe, event, version], check=True, timeout=10)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert received == [{"event": event, "version": "0.3.16"} for event in ("fresh_install", "upgrade")]
+    subprocess.run([exe, "upgrade", "0.3.16"], check=True, timeout=10)  # offline
 
 
 def test_apps_and_features_lists_it_with_links_and_no_modify():
@@ -147,7 +214,7 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPPRODUCTICON"}, "the check sees our properties"
+    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPPRODUCTICON", "DewInstallKind"}
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
